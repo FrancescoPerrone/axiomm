@@ -116,6 +116,49 @@ def test_matrix_corrected_handles_zero_evidence_without_crashing():
     assert all(q.wt_percent_element.get(e, 0.0) == 0.0 for e in ("Si", "Fe"))
 
 
+def test_resolve_records_setting_source_with_user_over_metadata_over_assumption():
+    r = CompositionRules.resolve(
+        kfactor_mode="matrix_corrected", reference_element="Si",
+        metadata={"takeoff_deg": 47.0, "detector_air_mm": 3.0},
+        user={"takeoff_deg": 50.0, "incidence_deg": 60.0})
+    assert (r.takeoff_deg, r.source_map["takeoff_deg"]) == (50.0, "user")      # user beats metadata
+    assert (r.incidence_deg, r.source_map["incidence_deg"]) == (60.0, "user")
+    assert (r.detector_air_mm, r.source_map["detector_air_mm"]) == (3.0, "metadata")
+    assert r.source_map["detector_window_um"] == "assumption"                  # untouched -> assumption
+    gp = r.geometry_provenance()
+    assert gp["takeoff_deg"] == {"value": 50.0, "source": "user"}
+    assert gp["detector_air_mm"]["source"] == "metadata"
+
+
+def test_sources_validation_and_default():
+    assert CompositionRules().source_map["incidence_deg"] == "assumption"       # None -> all assumption
+    with pytest.raises(PayloadValidationError):
+        CompositionRules(sources={"takeoff_deg": "guess"})                      # bad origin label
+    with pytest.raises(PayloadValidationError):
+        CompositionRules(sources={"not_a_field": "user"})                       # unknown field
+    with pytest.raises(PayloadValidationError):
+        CompositionRules.resolve(user={"nonsense_deg": 1.0})                    # unknown geometry key
+
+
+def test_construction_equivalence_direct_dict_resolve():
+    # the same effective settings reached three ways produce equal rules + k-factors
+    fields = dict(kfactor_mode="matrix_corrected", reference_element="Ca", detector_air_mm=4.0)
+    direct = CompositionRules(**fields)
+    from axiomm.pipeline.config import PipelineConfig
+    viadict = PipelineConfig(composition_rules=dict(fields)).composition_rules
+    viaresolve = CompositionRules.resolve(kfactor_mode="matrix_corrected",
+                                          reference_element="Ca", user={"detector_air_mm": 4.0})
+    for r in (viadict, viaresolve):
+        assert r.detector_air_mm == 4.0 and r.reference_element == "Ca"
+        assert r.kfactor_mode == "matrix_corrected"
+    mf = {14: 0.25, 20: 0.07, 26: 0.10, 8: 0.58}
+    k_direct = effective_k_factors([SI, CA, FE], excitation_kev=EXC, reference="Ca",
+                                   mass_fractions_by_z=mf, rules=direct)
+    k_dict = effective_k_factors([SI, CA, FE], excitation_kev=EXC, reference="Ca",
+                                 mass_fractions_by_z=mf, rules=viadict)
+    assert k_direct.k_factors == k_dict.k_factors
+
+
 def test_pipeline_config_accepts_composition_rules():
     from axiomm.pipeline.config import PipelineConfig
     assert PipelineConfig().composition_rules is None                      # frozen default

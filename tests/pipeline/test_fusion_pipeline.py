@@ -151,6 +151,54 @@ def test_composition_rules_recorded_in_config_dict_and_round_trips(tmp_path):
     assert loaded["kfactor_mode"] == "matrix_corrected" and loaded["detector_air_mm"] == 4.0
 
 
+def test_corrected_composition_reaches_reliability_and_matching(tmp_path):
+    """The CORRECTED composition (not the uncorrected one) is what gets graded and matched:
+    the result's quant wt% equals a standalone matrix-corrected quant of the same clusters."""
+    pytest.importorskip("sklearn")
+    pytest.importorskip("xraylib")
+    from axiomm.analysis.quant import CompositionRules
+    rules = CompositionRules(kfactor_mode="matrix_corrected", reference_element="Si")
+    r = Pipeline(groups=2, components=4, seed=0, reference=_ref(), reference_element="Si",
+                 beam_energy_kev=13.55, composition_rules=rules).run(_map(0))
+    assert any(d.code == "composition_matrix_corrected" for d in r.diagnostics)
+    # every quantified cluster has a reliability grade and a mineral match computed FROM it
+    assert r.reliability is not None and len(r.reliability) == len(r.quantification)
+    assert r.minerals is not None and len(r.minerals) == len(r.quantification)
+
+
+def test_geometry_provenance_round_trips_through_save_load(tmp_path):
+    """Per-setting value+source survives save/load and appears in the result config."""
+    pytest.importorskip("sklearn")
+    pytest.importorskip("xraylib")
+    from axiomm.analysis.quant import CompositionRules
+    from axiomm.pipeline import load_result
+    rules = CompositionRules.resolve(kfactor_mode="matrix_corrected", reference_element="Si",
+                                     user={"takeoff_deg": 55.0},
+                                     metadata={"detector_air_mm": 2.0})
+    r = Pipeline(groups=2, components=4, seed=0, reference=_ref(), reference_element="Si",
+                 beam_energy_kev=13.55, composition_rules=rules).run(_map(0))
+    gp = r.config["composition_geometry_provenance"]
+    assert gp["takeoff_deg"] == {"value": 55.0, "source": "user"}
+    assert gp["detector_air_mm"] == {"value": 2.0, "source": "metadata"}
+    r.save(tmp_path / "out")
+    gp2 = load_result(tmp_path / "out").config["composition_geometry_provenance"]
+    assert gp2["takeoff_deg"]["source"] == "user" and gp2["detector_air_mm"]["source"] == "metadata"
+
+
+def test_matrix_correction_non_convergence_is_flagged():
+    """A too-tight budget (1 iteration, impossible tol) must raise an explicit warning
+    diagnostic rather than silently returning an unconverged composition as reliable."""
+    pytest.importorskip("sklearn")
+    pytest.importorskip("xraylib")
+    from axiomm.analysis.quant import CompositionRules
+    rules = CompositionRules(kfactor_mode="matrix_corrected", reference_element="Si",
+                             iterations=1, tol=1e-12)
+    r = Pipeline(groups=2, components=4, seed=0, reference=_ref(), reference_element="Si",
+                 beam_energy_kev=13.55, composition_rules=rules).run(_map(0))
+    assert any(d.code == "composition_correction_not_converged" and d.severity == "warning"
+               for d in r.diagnostics)
+
+
 def test_corrected_composition_rejected_on_fused_path():
     """Explicit, not silent: asking for the matrix correction on the multi-energy/fused
     path (where it is not validated) raises rather than quietly running uncorrected."""

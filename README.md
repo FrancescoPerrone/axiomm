@@ -150,6 +150,27 @@ rules = CompositionRules(
 result = Pipeline(beam_energy="13.55 keV", composition_rules=rules).run("map.h5")
 ```
 
+**Tracking where each geometry value came from.** Because these settings are not in
+the XRM-map metadata, you can record the origin of each one — acquisition metadata,
+an explicit user value, or a fallback assumption — with `CompositionRules.resolve`.
+Precedence is **user → metadata → assumption**: an explicit user value overrides an
+acquisition-metadata value, which overrides the default assumption.
+
+```python
+rules = CompositionRules.resolve(
+    kfactor_mode="matrix_corrected", reference_element="Si",
+    metadata={"takeoff_deg": 47.0},      # e.g. recovered from a beamline record
+    user={"detector_air_mm": 4.0},       # an explicit override
+)
+rules.source_map["takeoff_deg"]          # -> "metadata"
+rules.source_map["detector_air_mm"]      # -> "user"
+rules.source_map["incidence_deg"]        # -> "assumption" (untouched default)
+```
+
+The effective value **and its source** for every geometry setting are recorded in
+the result config (`result.config["composition_geometry_provenance"]`) and survive
+`save()` / `load_result()` and the HTML report.
+
 **Scope and current limitations — read before using.**
 
 - **Semi-quantitative, not standards-validated.** On a USGS reference glass it

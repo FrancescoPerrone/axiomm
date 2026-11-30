@@ -22,6 +22,7 @@ the default.
 """
 from __future__ import annotations
 
+import dataclasses
 import math
 from dataclasses import asdict, dataclass
 
@@ -34,6 +35,16 @@ from axiomm.analysis.quant.models import KFactorSet
 # air composition by mass fraction (dry, near sea level)
 _AIR = {7: 0.7552, 8: 0.2318, 18: 0.0130}
 _RHO = {"Be": 1.848, "Si": 2.330, "air": 1.205e-3}   # g/cm^3
+
+# the instrument geometry/detector settings whose origin we track (acquisition metadata vs
+# user-supplied vs assumption). These are the physical inputs the correction depends on and
+# that are NOT in XRM-map acquisition metadata, so their source matters for interpretation.
+_GEOMETRY_FIELDS = (
+    "incidence_deg", "takeoff_deg", "detector_air_mm",
+    "detector_window_element", "detector_window_um",
+    "detector_active_element", "detector_active_mm", "sample_thickness_mg_cm2",
+)
+_SOURCE_LABELS = ("user", "metadata", "assumption")
 
 
 @dataclass(frozen=True)
@@ -62,6 +73,9 @@ class CompositionRules:
     max_correction_factor: float = 1.0e3            # cap 1/(eff*A); above => not reliably correctable
     iterations: int = 25                            # cap; the self-consistent loop typically converges in ~10
     tol: float = 1e-4
+    # per-setting origin for the geometry fields: {field: "user"|"metadata"|"assumption"}.
+    # None => every geometry field is an assumption (the honest default). Built by resolve().
+    sources: dict | None = None
 
     def __post_init__(self):
         if self.kfactor_mode not in ("theoretical_uncorrected", "matrix_corrected"):
@@ -71,7 +85,8 @@ class CompositionRules:
         for name in ("incidence_deg", "takeoff_deg"):
             v = getattr(self, name)
             if not (0.0 < float(v) <= 90.0):
-                raise PayloadValidationError(f"{name} must be in (0, 90] degrees; got {v!r}.")
+                raise PayloadValidationError(
+                    f"{name} must be in (0, 90] degrees from the sample surface; got {v!r}.")
         for name in ("detector_window_um", "detector_air_mm", "detector_active_mm"):
             if float(getattr(self, name)) < 0.0:
                 raise PayloadValidationError(f"{name} must be >= 0; got {getattr(self, name)!r}.")
@@ -79,6 +94,59 @@ class CompositionRules:
             raise PayloadValidationError("sample_thickness_mg_cm2 must be > 0 or None (infinite).")
         if int(self.iterations) < 1:
             raise PayloadValidationError("iterations must be >= 1.")
+        if self.sources is not None:
+            if not isinstance(self.sources, dict):
+                raise PayloadValidationError("sources must be a dict {field: origin} or None.")
+            bad_f = set(self.sources) - set(_GEOMETRY_FIELDS)
+            if bad_f:
+                raise PayloadValidationError(
+                    f"sources has unknown geometry field(s) {sorted(bad_f)}; "
+                    f"valid: {list(_GEOMETRY_FIELDS)}.")
+            bad_v = {k: v for k, v in self.sources.items() if v not in _SOURCE_LABELS}
+            if bad_v:
+                raise PayloadValidationError(
+                    f"sources origins must be one of {_SOURCE_LABELS}; got {bad_v}.")
+            # normalize to a plain dict copy (frozen dataclass: use object.__setattr__)
+            object.__setattr__(self, "sources", dict(self.sources))
+
+    @property
+    def source_map(self) -> dict:
+        """Effective origin of every tracked geometry setting ('assumption' if untracked)."""
+        s = dict(self.sources or {})
+        return {f: s.get(f, "assumption") for f in _GEOMETRY_FIELDS}
+
+    def geometry_provenance(self) -> dict:
+        """{field: {'value': effective_value, 'source': origin}} for save/load and reporting."""
+        sm = self.source_map
+        return {f: {"value": getattr(self, f), "source": sm[f]} for f in _GEOMETRY_FIELDS}
+
+    @classmethod
+    def resolve(cls, *, user=None, metadata=None, **base):
+        """Build rules with explicit setting provenance.
+
+        Precedence (documented): an explicit ``user`` value overrides an acquisition
+        ``metadata`` value, which overrides the assumption (the dataclass default). ``user``
+        and ``metadata`` are dicts of ``{geometry_field: value}``; ``base`` sets the
+        non-geometry fields (``kfactor_mode``, ``reference_element``, ``iterations`` …).
+        Each geometry setting's effective origin is recorded in ``sources``.
+        """
+        user = dict(user or {})
+        metadata = dict(metadata or {})
+        unknown = (set(user) | set(metadata)) - set(_GEOMETRY_FIELDS)
+        if unknown:
+            raise PayloadValidationError(
+                f"unknown geometry setting(s) {sorted(unknown)}; valid: {list(_GEOMETRY_FIELDS)}.")
+        values, sources = {}, {}
+        for fld in _GEOMETRY_FIELDS:
+            if fld in user:
+                values[fld] = user[fld]
+                sources[fld] = "user"
+            elif fld in metadata:
+                values[fld] = metadata[fld]
+                sources[fld] = "metadata"
+            else:
+                sources[fld] = "assumption"           # leave at the dataclass default
+        return cls(**base, **values, sources=sources)
 
 
 def _mu(xl, z_or_frac, e_kev):

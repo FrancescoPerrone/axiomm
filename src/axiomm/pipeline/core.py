@@ -419,12 +419,15 @@ class Pipeline:
             # path (else branch) is unchanged. Each cluster's peak set is quantified
             # with its own iteratively refined effective k-factors.
             from axiomm.analysis.quant import quantify_matrix_corrected
-            quant_list, k = [], None
+            quant_list, k, unconverged = [], None, []
             for ps in peaks:
-                qc, k, _info = quantify_matrix_corrected(
+                qc, k, info = quantify_matrix_corrected(
                     ps, quant_elements, excitation_kev=cfg.beam_energy_kev,
                     reference=cfg.reference_element, rules=rules)
                 quant_list.append(qc)
+                if not info.get("converged", True):
+                    unconverged.append((int(getattr(qc, "cluster_id", -1) or -1),
+                                        info.get("final_max_delta_wt%")))
             quant = tuple(quant_list)
             if k is None:
                 k = compute_k_factors(reference.element_refs(cations),
@@ -434,6 +437,14 @@ class Pipeline:
                 f"matrix-corrected composition (opt-in, {len(quant)} clusters); "
                 "detector/geometry parameters are declared assumptions, not metadata — "
                 "semi-quantitative, not standards-validated."))
+            if unconverged:
+                # Explicit signal: the self-consistent loop did not converge for some clusters.
+                # The composition is still returned, but flagged as not reliably corrected.
+                diagnostics.append(Diagnostic(
+                    "warning", "composition_correction_not_converged",
+                    f"matrix correction did not converge for {len(unconverged)} cluster(s) "
+                    f"(max residual wt% {max((d for _, d in unconverged if d is not None), default=float('nan')):.3g}); "
+                    "treat their corrected composition as unreliable — raise iterations or widen tol."))
         else:
             k = compute_k_factors(reference.element_refs(cations),
                                   excitation_kev=cfg.beam_energy_kev, reference=cfg.reference_element)
@@ -780,7 +791,12 @@ class Pipeline:
                 # effective composition rules (None = frozen uncorrected default); recorded
                 # so a run reproduces and the report/exports carry the correction settings.
                 "composition_rules": (dataclasses.asdict(c.composition_rules)
-                                      if c.composition_rules is not None else None)}
+                                      if c.composition_rules is not None else None),
+                # readable {setting: {value, source}} for the instrument geometry, so the
+                # report/exports show each value's origin (user / metadata / assumption).
+                "composition_geometry_provenance": (
+                    c.composition_rules.geometry_provenance()
+                    if getattr(c.composition_rules, "geometry_provenance", None) else None)}
 
     def _provenance(self, cfg, decomp, clustering, reference, policy=None,
                     *, fusion_experimental=None) -> dict:
