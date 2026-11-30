@@ -88,3 +88,15 @@ def test_matrix_corrected_changes_ratios_vs_uncorrected():
     # corrected Si wt% is higher (absorption/efficiency boosts the suppressed low-E line)
     assert qC.wt_percent_element["Si"] > q0.wt_percent_element["Si"]
     assert info["mode"] == "matrix_corrected"
+
+
+def test_pipeline_config_accepts_composition_rules():
+    from axiomm.pipeline.config import PipelineConfig
+    assert PipelineConfig().composition_rules is None                      # frozen default
+    cfg = PipelineConfig(composition_rules=CompositionRules(kfactor_mode="matrix_corrected"))
+    assert cfg.composition_rules.kfactor_mode == "matrix_corrected"
+    cfg2 = PipelineConfig(composition_rules={"kfactor_mode": "matrix_corrected",
+                                             "reference_element": "Ca"})
+    assert isinstance(cfg2.composition_rules, CompositionRules)            # dict coerced
+    with pytest.raises(PayloadValidationError):
+        PipelineConfig(composition_rules=123)

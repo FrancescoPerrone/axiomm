@@ -63,6 +63,7 @@ class PipelineConfig:
     bridge_dispersion_limit: float = 2.0       # bridge ratios spreading wider than this (max/min) = low confidence
     bridge_low_confidence: str = "flag"        # what to do then: "flag" (apply+warn), "refuse" (scale=1+warn), "raise"
     energy_selection: object = "best_excited"  # fusion per-element energy policy: name / policy instance
+    composition_rules: object = None           # None (frozen uncorrected quant) or a CompositionRules / dict
     extra: dict = field(default_factory=dict)   # reserved for future settings
 
     def __post_init__(self) -> None:
@@ -96,6 +97,16 @@ class PipelineConfig:
                     f"Pipeline beam_energy_kev must be a finite number > 0 (or None); got {b!r}.")
         if not isinstance(self.reference_element, str) or not self.reference_element:
             raise PayloadValidationError("Pipeline reference_element must be a non-empty string.")
+        if self.composition_rules is not None:
+            from axiomm.analysis.quant import CompositionRules
+            cr = self.composition_rules
+            if isinstance(cr, dict):
+                cr = CompositionRules(**cr)
+            if not isinstance(cr, CompositionRules):
+                raise PayloadValidationError(
+                    "Pipeline composition_rules must be a CompositionRules, a dict of its "
+                    f"fields, or None; got {type(self.composition_rules).__name__}.")
+            self.composition_rules = cr
         if self.fusion_cross_cal not in ("bridge", "none"):
             raise PayloadValidationError(
                 f"Pipeline fusion_cross_cal must be 'bridge' or 'none'; got {self.fusion_cross_cal!r}.")

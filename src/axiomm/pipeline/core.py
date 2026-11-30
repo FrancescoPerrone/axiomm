@@ -412,10 +412,32 @@ class Pipeline:
         cations, signal_axis = self._cations_for_quant(payload, reference, cfg, diagnostics)
         peaks = measure_peaks(means, signal_axis, reference)
 
-        k = compute_k_factors(reference.element_refs(cations),
-                              excitation_kev=cfg.beam_energy_kev, reference=cfg.reference_element)
         quant_elements = self._quant_elements(reference, reference.element_refs(cations))
-        quant = quantify_cluster_means(list(peaks), k, quant_elements, reference_name=reference.name)
+        rules = getattr(cfg, "composition_rules", None)
+        if rules is not None and getattr(rules, "kfactor_mode", None) == "matrix_corrected":
+            # Opt-in matrix/detector-corrected composition. The frozen uncorrected
+            # path (else branch) is unchanged. Each cluster's peak set is quantified
+            # with its own iteratively refined effective k-factors.
+            from axiomm.analysis.quant import quantify_matrix_corrected
+            quant_list, k = [], None
+            for ps in peaks:
+                qc, k, _info = quantify_matrix_corrected(
+                    ps, quant_elements, excitation_kev=cfg.beam_energy_kev,
+                    reference=cfg.reference_element, rules=rules)
+                quant_list.append(qc)
+            quant = tuple(quant_list)
+            if k is None:
+                k = compute_k_factors(reference.element_refs(cations),
+                                      excitation_kev=cfg.beam_energy_kev, reference=cfg.reference_element)
+            diagnostics.append(Diagnostic(
+                "info", "composition_matrix_corrected",
+                f"matrix-corrected composition (opt-in, {len(quant)} clusters); "
+                "detector/geometry parameters are declared assumptions, not metadata — "
+                "semi-quantitative, not standards-validated."))
+        else:
+            k = compute_k_factors(reference.element_refs(cations),
+                                  excitation_kev=cfg.beam_energy_kev, reference=cfg.reference_element)
+            quant = quantify_cluster_means(list(peaks), k, quant_elements, reference_name=reference.name)
         # The net-count floor is a counting-statistics screen, so grade it on the RAW
         # (un-normalized) net counts, not the monitor-normalized quant intensities whose
         # magnitude no longer reflects how many photons were counted (#4). The weight
