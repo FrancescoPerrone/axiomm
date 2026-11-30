@@ -60,7 +60,7 @@ class CompositionRules:
     sample_thickness_mg_cm2: float | None = None     # None = infinitely thick
     min_corrected_line_kev: float = 1.0              # exclude lines below this (not reliably correctable)
     max_correction_factor: float = 1.0e3            # cap 1/(eff*A); above => not reliably correctable
-    iterations: int = 8
+    iterations: int = 25                            # cap; the self-consistent loop typically converges in ~10
     tol: float = 1e-4
 
     def __post_init__(self):
@@ -198,6 +198,7 @@ def quantify_matrix_corrected(peaks, elements, *, excitation_kev, reference,
     k = compute_k_factors(k_elems, excitation_kev=excitation_kev, reference=reference)
     q = quantify(peaks, k, elements)
     history = []
+    delta = float("inf")
     for it in range(rules.iterations):
         mf = _mass_fractions_by_z(q.wt_percent_oxide, elements, xl)
         k = effective_k_factors(k_elems, excitation_kev=excitation_kev, reference=reference,
@@ -207,12 +208,14 @@ def quantify_matrix_corrected(peaks, elements, *, excitation_kev, reference,
         cur = dict(q_new.wt_percent_element)
         delta = max((abs(cur.get(s, 0.0) - prev.get(s, 0.0)) for s in set(prev) | set(cur)),
                     default=0.0)
-        history.append({"iter": it + 1, "max_delta_wt%": round(delta, 5)})
+        history.append({"iter": it + 1, "max_delta_wt%": round(delta, 6)})
         q = q_new
-        if delta < rules.tol:
+        if delta <= rules.tol:
             break
+    # convergence is judged on the actual (unrounded) final delta, not the stored rounded value
     info = {"mode": "matrix_corrected", "iterations_run": len(history), "history": history,
-            "converged": bool(history and history[-1]["max_delta_wt%"] < rules.tol),
+            "converged": bool(delta <= rules.tol), "final_max_delta_wt%": float(delta),
+            "termination": "tolerance" if delta <= rules.tol else "iteration_cap",
             "excluded_low_energy": excluded,
             "corrected_elements": [e.symbol for e in k_elems]}
     return q, k, info
