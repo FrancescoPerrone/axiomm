@@ -90,6 +90,32 @@ def test_matrix_corrected_changes_ratios_vs_uncorrected():
     assert info["mode"] == "matrix_corrected"
 
 
+def test_absorption_factor_thin_vs_thick_limits():
+    # F7 limiting cases: a thicker sample absorbs at least as much as a thinner one,
+    # and a finite thick sample approaches the infinite-thickness factor.
+    from axiomm.analysis.quant.matrix_correction import _absorption_factor, _import_xraylib
+    xl = _import_xraylib()
+    mf = {14: 0.25, 20: 0.07, 26: 0.10, 8: 0.58}
+    thin = CompositionRules(kfactor_mode="matrix_corrected", sample_thickness_mg_cm2=0.1)
+    thick = CompositionRules(kfactor_mode="matrix_corrected", sample_thickness_mg_cm2=1000.0)
+    inf = CompositionRules(kfactor_mode="matrix_corrected", sample_thickness_mg_cm2=None)
+    a_thin = _absorption_factor(xl, 1.74, EXC, mf, thin)
+    a_thick = _absorption_factor(xl, 1.74, EXC, mf, thick)
+    a_inf = _absorption_factor(xl, 1.74, EXC, mf, inf)
+    assert 0 < a_thin < a_thick                       # thicker emits more (larger A) up to saturation
+    assert a_thick == pytest.approx(a_inf, rel=1e-6)  # 1000 mg/cm^2 ~ infinitely thick here
+
+
+def test_matrix_corrected_handles_zero_evidence_without_crashing():
+    # F7 inadequate evidence: all-zero peaks must not crash; elements read measured_zero.
+    rules = CompositionRules(kfactor_mode="matrix_corrected", reference_element="Ca")
+    peaks = _peaks([("Si", 1.740, 0.0), ("Ca", 3.692, 0.0), ("Fe", 6.404, 0.0)])
+    q, _k, info = quantify_matrix_corrected(peaks, [SI, CA, FE, OXY],
+                                            excitation_kev=EXC, reference="Ca", rules=rules)
+    assert info["mode"] == "matrix_corrected"
+    assert all(q.wt_percent_element.get(e, 0.0) == 0.0 for e in ("Si", "Fe"))
+
+
 def test_pipeline_config_accepts_composition_rules():
     from axiomm.pipeline.config import PipelineConfig
     assert PipelineConfig().composition_rules is None                      # frozen default

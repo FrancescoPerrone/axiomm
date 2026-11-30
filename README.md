@@ -128,6 +128,50 @@ Pipeline(naming_policy="conservative").run("map.bcf")   # species only, else unr
 Pipeline(naming_policy="permissive").run("map.bcf")     # always name the best candidate
 ```
 
+#### Experimental: matrix/detector-corrected composition (opt-in)
+
+By default, composition uses **theoretical, production-only** k-factors: they
+model fluorescence *production* but not detector efficiency or matrix
+self-absorption, so low-energy lines in an absorbing matrix are systematically
+over-weighted. An **opt-in, experimental** mode corrects the effective
+sensitivity with a detector-efficiency term and an iterated matrix-absorption
+term, exposed as `composition_rules`:
+
+```python
+from axiomm import Pipeline
+from axiomm.analysis.quant import CompositionRules
+
+rules = CompositionRules(
+    kfactor_mode="matrix_corrected",   # default is "theoretical_uncorrected" (unchanged)
+    reference_element="Si",
+    detector_window_element="Be", detector_window_um=8.0,   # declared, not read from metadata
+    detector_air_mm=10.0, incidence_deg=45.0, takeoff_deg=45.0,
+)
+result = Pipeline(beam_energy="13.55 keV", composition_rules=rules).run("map.h5")
+```
+
+**Scope and current limitations — read before using.**
+
+- **Semi-quantitative, not standards-validated.** On a USGS reference glass it
+  sharply reduces cation-ratio error versus the uncorrected mode, but **no
+  accuracy claim is made**: a sensitivity study shows the result is **not robust**
+  to the assumed geometry/air path (e.g. an Fe/Si signed error swinging from
+  roughly −85 % to +142 % across a 0–30 mm air path). Treat it as an exploratory
+  estimate pending independent, standards-based validation.
+- **The instrument parameters above are declared assumptions, not read from the
+  file.** The correction is only as good as they are; supply your beamline's real
+  geometry, window and air path.
+- **Low-energy guard.** Lines below `min_corrected_line_kev` (default 1.0 keV) are
+  excluded from the correction rather than over-amplified; the chosen reference
+  element must survive the guard or the call raises.
+- **Single-energy only.** On the multi-energy/**fused** path this mode raises
+  rather than silently running uncorrected — run a single-energy map, or omit
+  `composition_rules`.
+- **The default path is unchanged.** With `composition_rules=None` (the default)
+  the composition is byte-identical to the frozen release; the correction never
+  engages unless you opt in. The effective rules are recorded in the result's
+  config/provenance and survive `save()`/`load_result()`.
+
 The individual tools are one import away too, and building the input takes
 one line:
 

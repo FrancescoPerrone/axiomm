@@ -129,6 +129,53 @@ def test_single_energy_quant_provenance_has_no_cross_energy_keys():
     assert "cross_energy_scale" not in params and "cross_energy_status" not in params
 
 
+def test_composition_rules_recorded_in_config_dict_and_round_trips(tmp_path):
+    """The opt-in correction's effective rules must reach provenance so a run reproduces
+    and the report/exports carry them; None stays None (frozen default)."""
+    pytest.importorskip("sklearn")
+    pytest.importorskip("xraylib")
+    from axiomm.analysis.quant import CompositionRules
+    from axiomm.pipeline import load_result
+    assert Pipeline(reference=_ref())._config_dict()["composition_rules"] is None
+    rules = CompositionRules(kfactor_mode="matrix_corrected", reference_element="Si",
+                             detector_air_mm=4.0)
+    pipe = Pipeline(groups=2, components=4, seed=0, reference=_ref(), reference_element="Si",
+                    beam_energy_kev=13.55, composition_rules=rules)
+    cfg = pipe._config_dict()["composition_rules"]
+    assert cfg["kfactor_mode"] == "matrix_corrected" and cfg["detector_air_mm"] == 4.0
+    # survives save/load on a real single-energy run and is recorded in the result config
+    r = pipe.run(_map(0))
+    assert any(d.code == "composition_matrix_corrected" for d in r.diagnostics)
+    r.save(tmp_path / "out")
+    loaded = load_result(tmp_path / "out").config["composition_rules"]
+    assert loaded["kfactor_mode"] == "matrix_corrected" and loaded["detector_air_mm"] == 4.0
+
+
+def test_corrected_composition_rejected_on_fused_path():
+    """Explicit, not silent: asking for the matrix correction on the multi-energy/fused
+    path (where it is not validated) raises rather than quietly running uncorrected."""
+    pytest.importorskip("sklearn")
+    pytest.importorskip("xraylib")
+    from axiomm.analysis.quant import CompositionRules
+    group = MultiEnergyMapGroup.from_pairs([(2.9, _map(0)), (13.55, _map(1))])
+    rules = CompositionRules(kfactor_mode="matrix_corrected", reference_element="Si")
+    pipe = Pipeline(groups=2, components=4, seed=0, reference=_ref(), reference_element="Si",
+                    composition_rules=rules)
+    with pytest.raises(PayloadValidationError, match="multi-energy/fused"):
+        pipe.run(group)
+
+
+def test_fusion_default_composition_rules_none_runs_uncorrected():
+    """The frozen default (composition_rules=None) runs the fused path unchanged."""
+    pytest.importorskip("sklearn")
+    pytest.importorskip("xraylib")
+    group = MultiEnergyMapGroup.from_pairs([(2.9, _map(0)), (13.55, _map(1))])
+    r = Pipeline(groups=2, components=4, seed=0, reference=_ref(),
+                 reference_element="Si").run(group)
+    assert r.quantification is not None
+    assert not any(d.code == "composition_matrix_corrected" for d in r.diagnostics)
+
+
 def test_fusion_reliability_uses_source_raw_counting_basis():
     """#4: fused reliability grades each element's net-count floor on the RAW source counts,
     not the monitor-normalized fused quant; provenance records the source-raw basis."""

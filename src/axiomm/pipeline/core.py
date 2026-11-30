@@ -464,6 +464,15 @@ class Pipeline:
         single-payload path (``run`` above) is untouched."""
         from axiomm.analysis.fusion import verify_registration
         cfg = self.config
+        # The opt-in matrix-corrected composition is validated only for the single-energy
+        # path. Rather than silently apply the uncorrected quant when the user asked for
+        # the correction, fail clearly on the multi-energy/fused path (explicit, not silent).
+        rules = getattr(cfg, "composition_rules", None)
+        if rules is not None and getattr(rules, "kfactor_mode", None) == "matrix_corrected":
+            raise PayloadValidationError(
+                "composition_rules kfactor_mode='matrix_corrected' is not supported on the "
+                "multi-energy/fused path (it is validated for single-energy only). Run a "
+                "single-energy map, or omit composition_rules (uncorrected) for fusion.")
         diagnostics: list[Diagnostic] = []
         diagnostics += verify_registration(group)   # raises RegistrationError on a grid mismatch
 
@@ -767,7 +776,11 @@ class Pipeline:
                 "fusion_cross_cal": c.fusion_cross_cal,
                 "bridge_dispersion_limit": c.bridge_dispersion_limit,
                 "bridge_low_confidence": c.bridge_low_confidence,
-                "energy_selection": _stage_name(c.energy_selection, "best_excited")}
+                "energy_selection": _stage_name(c.energy_selection, "best_excited"),
+                # effective composition rules (None = frozen uncorrected default); recorded
+                # so a run reproduces and the report/exports carry the correction settings.
+                "composition_rules": (dataclasses.asdict(c.composition_rules)
+                                      if c.composition_rules is not None else None)}
 
     def _provenance(self, cfg, decomp, clustering, reference, policy=None,
                     *, fusion_experimental=None) -> dict:
