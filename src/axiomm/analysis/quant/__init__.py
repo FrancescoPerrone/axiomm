@@ -19,6 +19,11 @@ from axiomm.analysis.quant.io import (
     write_reliability,
 )
 from axiomm.analysis.quant.kfactors import compute_k_factors
+from axiomm.analysis.quant.matrix_correction import (
+    CompositionRules,
+    effective_k_factors,
+    quantify_matrix_corrected,
+)
 from axiomm.analysis.quant.models import KFactorSet, QuantResult
 from axiomm.analysis.quant.reliability import (
     ReliabilityConfig,
@@ -36,6 +41,9 @@ __all__ = [
     "assess_cluster_reliability",
     "assess_reliability",
     "compute_k_factors",
+    "quantify_matrix_corrected",
+    "effective_k_factors",
+    "CompositionRules",
     "quantify",
     "quantify_cluster_means",
     "read_kfactors",

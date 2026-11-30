@@ -1,0 +1,90 @@
+"""Tests for the opt-in matrix/detector-corrected ("complete") sensitivity mode.
+
+The frozen uncorrected path is covered elsewhere; these cover the new module only.
+xraylib is required for the physics, so the runtime tests skip without it.
+"""
+from __future__ import annotations
+
+import pytest
+
+from axiomm.analysis.errors import PayloadValidationError
+from axiomm.analysis.mineralogy.reference import ElementRef
+from axiomm.analysis.peaks.models import PeakMeasurement, PeakMeasurementSet
+from axiomm.analysis.quant import CompositionRules, compute_k_factors, quantify
+
+xraylib = pytest.importorskip("xraylib")
+from axiomm.analysis.quant import effective_k_factors, quantify_matrix_corrected
+
+EXC = 13.55
+# Si, Ca, Fe cations + F (ultra-low energy, must be guarded) + O for oxide conversion
+SI = ElementRef("Si", 1.740, 28.085, 14, ("SiO2", 1, 2), "Ka")
+CA = ElementRef("Ca", 3.692, 40.078, 20, ("CaO", 1, 1), "Ka")
+FE = ElementRef("Fe", 6.404, 55.845, 26, ("FeO", 1, 1), "Ka")
+F = ElementRef("F", 0.677, 18.998, 9, ("F", 1, 0), "Ka")
+OXY = ElementRef("O", 0.525, 15.999, 8, None, "Ka")
+
+
+def _peaks(nets):
+    return PeakMeasurementSet(measurements=tuple(
+        PeakMeasurement(s, e, float(n), float(n), 0.0, 13, True) for s, e, n in nets))
+
+
+def test_default_mode_is_uncorrected():
+    assert CompositionRules().kfactor_mode == "theoretical_uncorrected"
+
+
+@pytest.mark.parametrize("bad", [
+    {"kfactor_mode": "nonsense"}, {"incidence_deg": 0.0}, {"takeoff_deg": 120.0},
+    {"detector_window_um": -1.0}, {"sample_thickness_mg_cm2": 0.0}, {"iterations": 0}])
+def test_composition_rules_validation(bad):
+    with pytest.raises(PayloadValidationError):
+        CompositionRules(**bad)
+
+
+def test_effective_k_factors_absorption_lowers_low_energy_sensitivity():
+    # with a silicate matrix, the EFFECTIVE sensitivity of Si (low E, heavily absorbed)
+    # must be suppressed relative to its production sensitivity, pushing k_Si up.
+    rules = CompositionRules(kfactor_mode="matrix_corrected", reference_element="Fe")
+    mf = {14: 0.25, 20: 0.07, 26: 0.10, 8: 0.58}  # ~silicate-ish mass fractions by Z
+    base = compute_k_factors([SI, CA, FE], excitation_kev=EXC, reference="Fe")
+    eff = effective_k_factors([SI, CA, FE], excitation_kev=EXC, reference="Fe",
+                              mass_fractions_by_z=mf, rules=rules)
+    # Si effective sensitivity < Si production sensitivity (absorption + detector eff < 1)
+    assert eff.sensitivities["Si"] < base.sensitivities["Si"]
+    # detector efficiency and matrix absorption both reduce low-energy sensitivity more
+    assert eff.k_factors["Si"] > base.k_factors["Si"]        # Si boosted more after correction
+    assert eff.provenance.backend == "kfactors_matrix_corrected"
+
+
+def test_matrix_corrected_guards_ultra_low_energy_lines():
+    rules = CompositionRules(kfactor_mode="matrix_corrected", reference_element="Ca",
+                             min_corrected_line_kev=1.0)
+    peaks = _peaks([("Si", 1.740, 500.0), ("Ca", 3.692, 2000.0),
+                    ("Fe", 6.404, 30000.0), ("F", 0.677, 50.0)])
+    q, _k, info = quantify_matrix_corrected(peaks, [SI, CA, FE, F, OXY],
+                                           excitation_kev=EXC, reference="Ca", rules=rules)
+    # F (0.677 keV) is excluded; it must NOT dominate the composition
+    assert any(x["symbol"] == "F" for x in info["excluded_low_energy"])
+    assert "F" not in info["corrected_elements"]
+    assert q.wt_percent_element.get("F", 0.0) == 0.0
+
+
+def test_matrix_corrected_reference_must_survive_guard():
+    rules = CompositionRules(kfactor_mode="matrix_corrected", reference_element="F",
+                             min_corrected_line_kev=1.0)
+    peaks = _peaks([("Si", 1.740, 500.0), ("F", 0.677, 50.0)])
+    with pytest.raises(PayloadValidationError):
+        quantify_matrix_corrected(peaks, [SI, F, OXY], excitation_kev=EXC, reference="F", rules=rules)
+
+
+def test_matrix_corrected_changes_ratios_vs_uncorrected():
+    # same peaks, same reference: the correction must move the Fe/Si ratio toward Si
+    peaks = _peaks([("Si", 1.740, 500.0), ("Ca", 3.692, 2000.0), ("Fe", 6.404, 30000.0)])
+    k0 = compute_k_factors([SI, CA, FE], excitation_kev=EXC, reference="Ca")
+    q0 = quantify(peaks, k0, [SI, CA, FE, OXY])
+    rules = CompositionRules(kfactor_mode="matrix_corrected", reference_element="Ca")
+    qC, _kC, info = quantify_matrix_corrected(peaks, [SI, CA, FE, OXY],
+                                             excitation_kev=EXC, reference="Ca", rules=rules)
+    # corrected Si wt% is higher (absorption/efficiency boosts the suppressed low-E line)
+    assert qC.wt_percent_element["Si"] > q0.wt_percent_element["Si"]
+    assert info["mode"] == "matrix_corrected"

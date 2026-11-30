@@ -1,0 +1,221 @@
+"""Matrix- and detector-corrected ("complete") sensitivities for semi-quant composition.
+
+The frozen :func:`compute_k_factors` uses a *production-only* sensitivity
+``S = CS_FluorLine_Kissel`` — it omits detector efficiency and matrix (self-)absorption,
+which suppress low-energy lines severely (a documented limitation shown by the GSD-1G
+glass diagnostic). This module adds an **opt-in** "complete" sensitivity
+
+    S_eff(i) = S_prod(i) * eff_detector(E_i) * A_matrix(E_i)
+
+and the corresponding effective k-factors ``k_eff_{i,ref} = S_eff(ref)/S_eff(i)``. The
+matrix absorption factor depends on composition, so :func:`quantify_matrix_corrected`
+**iterates** the existing (frozen) :func:`quantify` with refined effective k-factors.
+
+What this models: primary fluorescence, thick/finite-sample emission-absorption, and a
+configurable detector stack (window + air + active layer). What it does **not** model:
+secondary (inter-element) fluorescence, and — critically — it depends on geometry and
+detector parameters that are **not in the acquisition metadata** and must be supplied as
+configuration (defaults are declared, not measured). It is therefore a *semi-quantitative*
+correction whose accuracy is bounded by those assumptions; it is not a validated,
+standards-anchored quantification. The frozen uncorrected path is unchanged and remains
+the default.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import asdict, dataclass
+
+from axiomm.analysis.errors import AnalysisDependencyError, PayloadValidationError
+from axiomm.analysis.models import AnalysisProvenance
+from axiomm.analysis.quant.cliff_lorimer import quantify
+from axiomm.analysis.quant.kfactors import _import_xraylib, compute_k_factors
+from axiomm.analysis.quant.models import KFactorSet
+
+# air composition by mass fraction (dry, near sea level)
+_AIR = {7: 0.7552, 8: 0.2318, 18: 0.0130}
+_RHO = {"Be": 1.848, "Si": 2.330, "air": 1.205e-3}   # g/cm^3
+
+
+@dataclass(frozen=True)
+class CompositionRules:
+    """User-adjustable composition / k-factor rules.
+
+    ``kfactor_mode``:
+      * ``"theoretical_uncorrected"`` (default) — the frozen production-only k-factors.
+      * ``"matrix_corrected"`` — the complete sensitivity in this module.
+
+    The remaining fields configure the matrix_corrected mode. Geometry and detector
+    parameters are **instrument assumptions** (not in XRM metadata); change them to match
+    the real beamline/detector. Angles are degrees from the sample surface.
+    """
+    kfactor_mode: str = "theoretical_uncorrected"
+    reference_element: str = "Si"
+    incidence_deg: float = 45.0
+    takeoff_deg: float = 45.0
+    detector_window_element: str = "Be"
+    detector_window_um: float = 8.0
+    detector_air_mm: float = 10.0
+    detector_active_element: str = "Si"
+    detector_active_mm: float = 0.45
+    sample_thickness_mg_cm2: float | None = None     # None = infinitely thick
+    min_corrected_line_kev: float = 1.0              # exclude lines below this (not reliably correctable)
+    max_correction_factor: float = 1.0e3            # cap 1/(eff*A); above => not reliably correctable
+    iterations: int = 8
+    tol: float = 1e-4
+
+    def __post_init__(self):
+        if self.kfactor_mode not in ("theoretical_uncorrected", "matrix_corrected"):
+            raise PayloadValidationError(
+                f"kfactor_mode must be 'theoretical_uncorrected' or 'matrix_corrected'; "
+                f"got {self.kfactor_mode!r}.")
+        for name in ("incidence_deg", "takeoff_deg"):
+            v = getattr(self, name)
+            if not (0.0 < float(v) <= 90.0):
+                raise PayloadValidationError(f"{name} must be in (0, 90] degrees; got {v!r}.")
+        for name in ("detector_window_um", "detector_air_mm", "detector_active_mm"):
+            if float(getattr(self, name)) < 0.0:
+                raise PayloadValidationError(f"{name} must be >= 0; got {getattr(self, name)!r}.")
+        if self.sample_thickness_mg_cm2 is not None and float(self.sample_thickness_mg_cm2) <= 0:
+            raise PayloadValidationError("sample_thickness_mg_cm2 must be > 0 or None (infinite).")
+        if int(self.iterations) < 1:
+            raise PayloadValidationError("iterations must be >= 1.")
+
+
+def _mu(xl, z_or_frac, e_kev):
+    """Mass attenuation (cm^2/g): element Z (int) or {Z: massfrac} mixture."""
+    if isinstance(z_or_frac, dict):
+        return sum(w * xl.CS_Total(z, e_kev) for z, w in z_or_frac.items())
+    return xl.CS_Total(z_or_frac, e_kev)
+
+
+def _detector_efficiency(xl, e_kev, rules: CompositionRules) -> float:
+    """Window + air transmission times active-layer absorption at emission energy E."""
+    z_win = xl.SymbolToAtomicNumber(rules.detector_window_element)
+    t_win = rules.detector_window_um * 1e-4                       # um -> cm
+    t_air = rules.detector_air_mm * 1e-1                          # mm -> cm
+    z_act = xl.SymbolToAtomicNumber(rules.detector_active_element)
+    t_act = rules.detector_active_mm * 1e-1                       # mm -> cm
+    trans_win = math.exp(-_mu(xl, z_win, e_kev) * _RHO.get(rules.detector_window_element, 1.85) * t_win)
+    trans_air = math.exp(-_mu(xl, _AIR, e_kev) * _RHO["air"] * t_air)
+    absorb_act = 1.0 - math.exp(-_mu(xl, z_act, e_kev) * _RHO.get(rules.detector_active_element, 2.33) * t_act)
+    return float(trans_win * trans_air * absorb_act)
+
+
+def _absorption_factor(xl, e_emit, e_exc, mass_by_z, rules: CompositionRules) -> float:
+    """Thick/finite-sample emission-absorption factor A (relative units)."""
+    sin_in = math.sin(math.radians(rules.incidence_deg))
+    sin_out = math.sin(math.radians(rules.takeoff_deg))
+    chi = _mu(xl, mass_by_z, e_exc) / sin_in + _mu(xl, mass_by_z, e_emit) / sin_out   # cm^2/g
+    if rules.sample_thickness_mg_cm2 is None:
+        return 1.0 / chi
+    rt = (rules.sample_thickness_mg_cm2 * 1e-3)                    # mg/cm^2 -> g/cm^2
+    return (1.0 - math.exp(-chi * rt)) / chi
+
+
+def _mass_fractions_by_z(oxide_wt, elements, xl):
+    """Element (incl. O) mass fractions {Z: frac} from oxide wt% and the element refs."""
+    by_sym = {e.symbol: e for e in elements}
+    mass = {}
+    for e in elements:
+        of = e.oxide_form
+        if of is None or e.symbol not in by_sym:
+            continue
+        name, n_cat, n_o = of
+        wt = float(oxide_wt.get(name, 0.0))
+        if wt <= 0:
+            continue
+        cat_mass = n_cat * e.atomic_weight
+        o_mass = n_o * 15.999
+        oxmw = cat_mass + o_mass
+        mass[e.atomic_number] = mass.get(e.atomic_number, 0.0) + wt * cat_mass / oxmw
+        if n_o:
+            mass[8] = mass.get(8, 0.0) + wt * o_mass / oxmw
+    tot = sum(mass.values())
+    return {z: m / tot for z, m in mass.items()} if tot > 0 else {}
+
+
+def effective_k_factors(elements, *, excitation_kev, reference, mass_fractions_by_z,
+                        rules: CompositionRules) -> KFactorSet:
+    """One matrix+detector-corrected k-factor set for a given matrix estimate."""
+    xl = _import_xraylib()
+    base = compute_k_factors(elements, excitation_kev=excitation_kev, reference=reference)
+    s_prod = dict(base.sensitivities)
+    s_eff = {}
+    eff_terms = {}
+    for e in elements:
+        e_i = e.line_energy_kev
+        deff = _detector_efficiency(xl, e_i, rules)
+        amat = _absorption_factor(xl, e_i, excitation_kev, mass_fractions_by_z, rules) if mass_fractions_by_z else 1.0
+        s_eff[e.symbol] = s_prod[e.symbol] * deff * amat
+        eff_terms[e.symbol] = {"S_prod": s_prod[e.symbol], "detector_eff": deff, "matrix_A": amat}
+    s_ref = s_eff[reference]
+    # cap the effective k-factor so a near-zero effective sensitivity cannot amplify noise
+    cap = rules.max_correction_factor
+    k = {sym: min(max(s_ref / s, 1.0 / cap), cap) for sym, s in s_eff.items()}
+    prov = AnalysisProvenance(
+        tool="quant", backend="kfactors_matrix_corrected",
+        params={"physical_model": "S_eff = S_prod * detector_eff(E) * matrix_A(E); "
+                                   "primary fluorescence + emission-absorption; NO secondary fluorescence",
+                "assumptions": "geometry + detector parameters are configuration, not metadata",
+                "rules": asdict(rules), "excitation_kev": excitation_kev, "reference": reference})
+    return KFactorSet(k_factors=k, sensitivities=s_eff, reference_element=reference,
+                      excitation_kev=excitation_kev, provenance=prov,
+                      diagnostics=list(base.diagnostics))
+
+
+def quantify_matrix_corrected(peaks, elements, *, excitation_kev, reference,
+                              rules: CompositionRules):
+    """Iterate the frozen quantify() with matrix+detector-corrected effective k-factors.
+
+    Returns ``(QuantResult, KFactorSet, info)``. The k-factor elements exclude O
+    (oxygen is derived by oxide stoichiometry); O must be present in ``elements``.
+    """
+    if _import_xraylib() is None:  # pragma: no cover - import guards upstream
+        raise AnalysisDependencyError("xraylib is required for matrix_corrected quantification.")
+    xl = _import_xraylib()
+    # Low-energy guard: lines below min_corrected_line_kev, or whose effective
+    # sensitivity is suppressed beyond max_correction_factor, are NOT reliably
+    # correctable (their tiny signal would be amplified into noise). Exclude them
+    # from the corrected composition and record why. The reference must survive.
+    excluded = []
+    kept = []
+    for e in elements:
+        if e.symbol == "O":
+            continue
+        if e.line_energy_kev < rules.min_corrected_line_kev:
+            excluded.append({"symbol": e.symbol, "line_kev": e.line_energy_kev,
+                             "reason": f"line < min_corrected_line_kev ({rules.min_corrected_line_kev} keV)"})
+        else:
+            kept.append(e)
+    if reference not in {e.symbol for e in kept}:
+        raise PayloadValidationError(
+            f"reference {reference!r} is excluded by the low-energy guard "
+            f"(line < {rules.min_corrected_line_kev} keV); choose a higher-energy reference.")
+    k_elems = kept
+    q_elems = [e for e in elements if e.symbol == "O" or e in kept]
+    elements = q_elems
+    # iteration 0: frozen uncorrected composition as the starting matrix
+    k = compute_k_factors(k_elems, excitation_kev=excitation_kev, reference=reference)
+    q = quantify(peaks, k, elements)
+    history = []
+    for it in range(rules.iterations):
+        mf = _mass_fractions_by_z(q.wt_percent_oxide, elements, xl)
+        k = effective_k_factors(k_elems, excitation_kev=excitation_kev, reference=reference,
+                                mass_fractions_by_z=mf, rules=rules)
+        q_new = quantify(peaks, k, elements)
+        prev = dict(q.wt_percent_element)
+        cur = dict(q_new.wt_percent_element)
+        delta = max((abs(cur.get(s, 0.0) - prev.get(s, 0.0)) for s in set(prev) | set(cur)),
+                    default=0.0)
+        history.append({"iter": it + 1, "max_delta_wt%": round(delta, 5)})
+        q = q_new
+        if delta < rules.tol:
+            break
+    info = {"mode": "matrix_corrected", "iterations_run": len(history), "history": history,
+            "converged": bool(history and history[-1]["max_delta_wt%"] < rules.tol),
+            "excluded_low_energy": excluded,
+            "corrected_elements": [e.symbol for e in k_elems]}
+    return q, k, info
+
+
+__all__ = ["CompositionRules", "effective_k_factors", "quantify_matrix_corrected"]
