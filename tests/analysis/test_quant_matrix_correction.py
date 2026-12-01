@@ -126,8 +126,16 @@ def test_resolve_records_setting_source_with_user_over_metadata_over_assumption(
     assert (r.detector_air_mm, r.source_map["detector_air_mm"]) == (3.0, "metadata")
     assert r.source_map["detector_window_um"] == "assumption"                  # untouched -> assumption
     gp = r.geometry_provenance()
-    assert gp["takeoff_deg"] == {"value": 50.0, "source": "user"}
+    assert gp["takeoff_deg"] == {"value": 50.0, "unit": "deg", "source": "user"}
     assert gp["detector_air_mm"]["source"] == "metadata"
+    # resolution + extraction mode are tracked the same way, with units
+    rr = CompositionRules.resolve(kfactor_mode="matrix_corrected",
+                                  metadata={"resolution_fano": 0.12},
+                                  user={"peak_extraction": "net_window"})
+    assert rr.source_map["resolution_fano"] == "metadata"
+    assert rr.geometry_provenance()["peak_extraction"] == {
+        "value": "net_window", "unit": "mode", "source": "user"}
+    assert rr.geometry_provenance()["resolution_noise_kev"]["unit"] == "keV"
 
 
 def test_sources_validation_and_default():

@@ -151,6 +151,40 @@ def test_composition_rules_recorded_in_config_dict_and_round_trips(tmp_path):
     assert loaded["kfactor_mode"] == "matrix_corrected" and loaded["detector_air_mm"] == 4.0
 
 
+def _ref_overlap():
+    """A reference with Ba La (4.47) overlapping Ti Ka (4.51) — below detector resolution."""
+    from axiomm.analysis.mineralogy.reference import ElementRef, MineralEndmember, MineralogyReference
+    els = {
+        "O": ElementRef("O", 0.525, 15.999, 8, None, "Ka"),
+        "Si": ElementRef("Si", 1.740, 28.085, 14, ("SiO2", 1, 2), "Ka"),
+        "Ca": ElementRef("Ca", 3.690, 40.078, 20, ("CaO", 1, 1), "Ka"),
+        "Ti": ElementRef("Ti", 4.510, 47.867, 22, ("TiO2", 1, 2), "Ka"),
+        "Ba": ElementRef("Ba", 4.466, 137.33, 56, ("BaO", 1, 1), "La"),
+        "Fe": ElementRef("Fe", 6.404, 55.845, 26, ("FeO", 1, 1), "Ka"),
+    }
+    minerals = (MineralEndmember("Rutile", "oxide", {"Ti": 1, "O": 2}, None, "i", basis="atom_counts"),)
+    return MineralogyReference(name="ov", version="1", elements=els, minerals=minerals,
+                              structural_exclude=frozenset({"O"}), family_display={"oxide": "Ox"})
+
+
+def test_ambiguous_overlap_is_flagged_and_not_silently_quantified():
+    """Ti Ka and Ba La overlap below resolution: the corrected pipeline must flag `line_overlap`
+    and quantify NEITHER (never invent a confident Ti or Ba from the blended peak)."""
+    pytest.importorskip("sklearn")
+    pytest.importorskip("xraylib")
+    from axiomm.analysis.quant import CompositionRules
+    rules = CompositionRules(kfactor_mode="matrix_corrected", reference_element="Ca")
+    r = Pipeline(groups=1, components=3, seed=0, reference=_ref_overlap(), reference_element="Ca",
+                 beam_energy_kev=13.55, composition_rules=rules).run(_map(0))
+    assert any(d.code == "line_overlap" for d in r.diagnostics)
+    for q in r.quantification:
+        assert "Ti" not in q.wt_percent_element and "Ba" not in q.wt_percent_element
+    # excluding the interferent (as the diagnostic advises) resolves the other line
+    r2 = Pipeline(groups=1, components=3, seed=0, reference=_ref_overlap(), reference_element="Ca",
+                  beam_energy_kev=13.55, exclude_elements={"Ba"}, composition_rules=rules).run(_map(0))
+    assert any("Ti" in q.wt_percent_element for q in r2.quantification)
+
+
 def test_corrected_mode_uses_local_fit_extractor_by_default():
     """The corrected path selects the constrained local-fit extractor; its backend reaches the
     quant provenance. The default/uncorrected path keeps net_intensity."""
@@ -198,11 +232,15 @@ def test_geometry_provenance_round_trips_through_save_load(tmp_path):
     r = Pipeline(groups=2, components=4, seed=0, reference=_ref(), reference_element="Si",
                  beam_energy_kev=13.55, composition_rules=rules).run(_map(0))
     gp = r.config["composition_geometry_provenance"]
-    assert gp["takeoff_deg"] == {"value": 55.0, "source": "user"}
-    assert gp["detector_air_mm"] == {"value": 2.0, "source": "metadata"}
+    assert gp["takeoff_deg"] == {"value": 55.0, "unit": "deg", "source": "user"}
+    assert gp["detector_air_mm"] == {"value": 2.0, "unit": "mm", "source": "metadata"}
+    # extraction mode + resolution model + their units survive into the config too
+    assert gp["peak_extraction"]["value"] == "local_fit" and gp["peak_extraction"]["unit"] == "mode"
+    assert gp["resolution_noise_kev"]["unit"] == "keV"
     r.save(tmp_path / "out")
     gp2 = load_result(tmp_path / "out").config["composition_geometry_provenance"]
     assert gp2["takeoff_deg"]["source"] == "user" and gp2["detector_air_mm"]["source"] == "metadata"
+    assert gp2["takeoff_deg"]["unit"] == "deg" and gp2["peak_extraction"]["value"] == "local_fit"
 
 
 def test_matrix_correction_non_convergence_is_flagged():

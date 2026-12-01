@@ -36,14 +36,28 @@ from axiomm.analysis.quant.models import KFactorSet
 _AIR = {7: 0.7552, 8: 0.2318, 18: 0.0130}
 _RHO = {"Be": 1.848, "Si": 2.330, "air": 1.205e-3}   # g/cm^3
 
-# the instrument geometry/detector settings whose origin we track (acquisition metadata vs
-# user-supplied vs assumption). These are the physical inputs the correction depends on and
-# that are NOT in XRM-map acquisition metadata, so their source matters for interpretation.
+# the instrument settings whose origin we track (acquisition metadata vs user-supplied vs
+# assumption). These are the physical/extraction inputs the correction depends on and that are
+# NOT in XRM-map acquisition metadata, so their source matters for interpretation.
 _GEOMETRY_FIELDS = (
     "incidence_deg", "takeoff_deg", "detector_air_mm",
     "detector_window_element", "detector_window_um",
     "detector_active_element", "detector_active_mm", "sample_thickness_mg_cm2",
 )
+# detector-resolution model + extraction mode are tracked the same way (the resolution model is a
+# calibration input the local-fit extractor depends on; the mode selects the extractor).
+_RESOLUTION_FIELDS = ("resolution_noise_kev", "resolution_fano", "peak_fit_window_sigma")
+_MODE_FIELDS = ("peak_extraction",)
+_TRACKED_SETTINGS = _GEOMETRY_FIELDS + _RESOLUTION_FIELDS + _MODE_FIELDS
+#: unit (or kind) of every tracked setting, so the provenance carries units through save/load.
+_SETTING_UNITS = {
+    "incidence_deg": "deg", "takeoff_deg": "deg", "detector_air_mm": "mm",
+    "detector_window_element": "element", "detector_window_um": "um",
+    "detector_active_element": "element", "detector_active_mm": "mm",
+    "sample_thickness_mg_cm2": "mg/cm^2", "resolution_noise_kev": "keV",
+    "resolution_fano": "dimensionless", "peak_fit_window_sigma": "sigma_units",
+    "peak_extraction": "mode",
+}
 _SOURCE_LABELS = ("user", "metadata", "assumption")
 
 
@@ -108,12 +122,12 @@ class CompositionRules:
             raise PayloadValidationError("peak_fit_window_sigma must be > 0.")
         if self.sources is not None:
             if not isinstance(self.sources, dict):
-                raise PayloadValidationError("sources must be a dict {field: origin} or None.")
-            bad_f = set(self.sources) - set(_GEOMETRY_FIELDS)
+                raise PayloadValidationError("sources must be a dict {setting: origin} or None.")
+            bad_f = set(self.sources) - set(_TRACKED_SETTINGS)
             if bad_f:
                 raise PayloadValidationError(
-                    f"sources has unknown geometry field(s) {sorted(bad_f)}; "
-                    f"valid: {list(_GEOMETRY_FIELDS)}.")
+                    f"sources has unknown setting(s) {sorted(bad_f)}; "
+                    f"valid: {list(_TRACKED_SETTINGS)}.")
             bad_v = {k: v for k, v in self.sources.items() if v not in _SOURCE_LABELS}
             if bad_v:
                 raise PayloadValidationError(
@@ -123,14 +137,19 @@ class CompositionRules:
 
     @property
     def source_map(self) -> dict:
-        """Effective origin of every tracked geometry setting ('assumption' if untracked)."""
+        """Effective origin of every tracked setting ('assumption' if untracked)."""
         s = dict(self.sources or {})
-        return {f: s.get(f, "assumption") for f in _GEOMETRY_FIELDS}
+        return {f: s.get(f, "assumption") for f in _TRACKED_SETTINGS}
 
     def geometry_provenance(self) -> dict:
-        """{field: {'value': effective_value, 'source': origin}} for save/load and reporting."""
+        """{setting: {'value', 'unit', 'source'}} for every tracked geometry, detector-resolution
+        and extraction-mode setting — carried through save/load and reporting."""
         sm = self.source_map
-        return {f: {"value": getattr(self, f), "source": sm[f]} for f in _GEOMETRY_FIELDS}
+        return {f: {"value": getattr(self, f), "unit": _SETTING_UNITS[f], "source": sm[f]}
+                for f in _TRACKED_SETTINGS}
+
+    #: alias (the provenance now spans geometry + resolution + mode, not geometry alone)
+    settings_provenance = geometry_provenance
 
     @classmethod
     def resolve(cls, *, user=None, metadata=None, **base):
@@ -138,18 +157,19 @@ class CompositionRules:
 
         Precedence (documented): an explicit ``user`` value overrides an acquisition
         ``metadata`` value, which overrides the assumption (the dataclass default). ``user``
-        and ``metadata`` are dicts of ``{geometry_field: value}``; ``base`` sets the
-        non-geometry fields (``kfactor_mode``, ``reference_element``, ``iterations`` …).
-        Each geometry setting's effective origin is recorded in ``sources``.
+        and ``metadata`` are dicts of ``{setting: value}`` over the tracked geometry,
+        detector-resolution and extraction-mode settings; ``base`` sets the remaining fields
+        (``kfactor_mode``, ``reference_element``, ``iterations`` …). Each tracked setting's
+        effective origin is recorded in ``sources``.
         """
         user = dict(user or {})
         metadata = dict(metadata or {})
-        unknown = (set(user) | set(metadata)) - set(_GEOMETRY_FIELDS)
+        unknown = (set(user) | set(metadata)) - set(_TRACKED_SETTINGS)
         if unknown:
             raise PayloadValidationError(
-                f"unknown geometry setting(s) {sorted(unknown)}; valid: {list(_GEOMETRY_FIELDS)}.")
+                f"unknown setting(s) {sorted(unknown)}; valid: {list(_TRACKED_SETTINGS)}.")
         values, sources = {}, {}
-        for fld in _GEOMETRY_FIELDS:
+        for fld in _TRACKED_SETTINGS:
             if fld in user:
                 values[fld] = user[fld]
                 sources[fld] = "user"

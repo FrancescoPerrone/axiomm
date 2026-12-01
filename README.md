@@ -144,32 +144,56 @@ from axiomm.analysis.quant import CompositionRules
 rules = CompositionRules(
     kfactor_mode="matrix_corrected",   # default is "theoretical_uncorrected" (unchanged)
     reference_element="Si",
+    peak_extraction="local_fit",       # "local_fit" (default) | "net_window" (legacy)
     detector_window_element="Be", detector_window_um=8.0,   # declared, not read from metadata
     detector_air_mm=10.0, incidence_deg=45.0, takeoff_deg=45.0,
+    resolution_noise_kev=0.05, resolution_fano=0.114,       # detector sigma(E) model
 )
 result = Pipeline(beam_energy="13.55 keV", composition_rules=rules).run("map.h5")
 ```
 
-**Tracking where each geometry value came from.** Because these settings are not in
-the XRM-map metadata, you can record the origin of each one — acquisition metadata,
-an explicit user value, or a fallback assumption — with `CompositionRules.resolve`.
-Precedence is **user → metadata → assumption**: an explicit user value overrides an
-acquisition-metadata value, which overrides the default assumption.
+**Tracking where each setting came from.** Because these settings are not in the
+XRM-map metadata, you can record the origin of each — acquisition metadata, an
+explicit user value, or a fallback assumption — with `CompositionRules.resolve`.
+Precedence is **user → metadata → assumption**. It covers the geometry, the
+detector-resolution model, and the extraction mode alike:
 
 ```python
 rules = CompositionRules.resolve(
     kfactor_mode="matrix_corrected", reference_element="Si",
-    metadata={"takeoff_deg": 47.0},      # e.g. recovered from a beamline record
-    user={"detector_air_mm": 4.0},       # an explicit override
+    metadata={"takeoff_deg": 47.0, "resolution_fano": 0.12},  # recovered beamline records
+    user={"detector_air_mm": 4.0, "peak_extraction": "local_fit"},  # explicit choices
 )
 rules.source_map["takeoff_deg"]          # -> "metadata"
 rules.source_map["detector_air_mm"]      # -> "user"
 rules.source_map["incidence_deg"]        # -> "assumption" (untouched default)
 ```
 
-The effective value **and its source** for every geometry setting are recorded in
-the result config (`result.config["composition_geometry_provenance"]`) and survive
+The effective value, **its unit, and its source** for every tracked setting are
+recorded in `result.config["composition_geometry_provenance"]` (e.g.
+`{"takeoff_deg": {"value": 47.0, "unit": "deg", "source": "metadata"}}`) and survive
 `save()` / `load_result()` and the HTML report.
+
+**Standalone (single spectrum, no map).** The same correction runs on one spectrum
+through the public quant functions — no pipeline required:
+
+```python
+from axiomm.analysis.quant import quantify_matrix_corrected, CompositionRules
+from axiomm.analysis.peaks import LocalFitMeasurer
+from axiomm.analysis.reference import get_reference
+
+ref = get_reference("minerals_default_v2")
+cations = [c for c in ref.cations_in_range(0.0, 40.0) if c != "O"]
+lines = {e.symbol: e.line_energy_kev for e in ref.element_refs(cations)}
+peaks = LocalFitMeasurer().measure(spectrum, energy_axis, lines)      # local-fit extraction
+q, kfac, info = quantify_matrix_corrected(
+    peaks, ref.element_refs(cations) + [oxygen_ref], excitation_kev=13.55,
+    reference="Ca", rules=CompositionRules(kfactor_mode="matrix_corrected"))
+q.wt_percent_element            # corrected element wt%; info["converged"] flags convergence
+```
+
+A verified, end-to-end runnable version of these snippets is in
+[`docs/examples/composition_rules_example.py`](docs/examples/composition_rules_example.py).
 
 **Scope and current limitations — read before using.**
 
