@@ -18,6 +18,7 @@ import numpy as np
 from axiomm.analysis.peaks.base import PeakMeasurer
 from axiomm.analysis.peaks.energy import resolve_energy_axis
 from axiomm.analysis.peaks.models import PeakMeasurement, PeakMeasurementSet
+from axiomm.analysis.peaks.local_fit import LocalFitConfig, LocalFitMeasurer
 from axiomm.analysis.peaks.net_intensity import NetIntensityMeasurer, PeakWindowConfig
 from axiomm.analysis.registry import Registry
 
@@ -28,6 +29,7 @@ if TYPE_CHECKING:
 #: Registry mapping a stable name to a peak-measurer **class**.
 peak_measurers: Registry = Registry("peak measurer")
 peak_measurers.register("net_intensity", lambda: NetIntensityMeasurer)
+peak_measurers.register("local_fit", lambda: LocalFitMeasurer)
 
 
 def get_peak_measurer(name: str):
@@ -76,6 +78,8 @@ def measure_peaks(means, energy_axis, reference=None, *, lines=None, measurer=No
 
 
 __all__ = [
+    "LocalFitConfig",
+    "LocalFitMeasurer",
     "NetIntensityMeasurer",
     "PeakMeasurement",
     "PeakMeasurementSet",

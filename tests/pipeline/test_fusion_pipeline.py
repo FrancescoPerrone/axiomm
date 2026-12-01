@@ -151,6 +151,26 @@ def test_composition_rules_recorded_in_config_dict_and_round_trips(tmp_path):
     assert loaded["kfactor_mode"] == "matrix_corrected" and loaded["detector_air_mm"] == 4.0
 
 
+def test_corrected_mode_uses_local_fit_extractor_by_default():
+    """The corrected path selects the constrained local-fit extractor; its backend reaches the
+    quant provenance. The default/uncorrected path keeps net_intensity."""
+    pytest.importorskip("sklearn")
+    pytest.importorskip("xraylib")
+    from axiomm.analysis.quant import CompositionRules
+    rules = CompositionRules(kfactor_mode="matrix_corrected", reference_element="Si")
+    r = Pipeline(groups=2, components=4, seed=0, reference=_ref(), reference_element="Si",
+                 beam_energy_kev=13.55, composition_rules=rules).run(_map(0))
+    # the corrected run records the local_fit extractor in config (default for corrected mode)
+    assert r.config["composition_rules"]["peak_extraction"] == "local_fit"
+    assert any(d.code == "composition_matrix_corrected" for d in r.diagnostics)
+    # opting out reproduces the net-window extractor without error
+    rules2 = CompositionRules(kfactor_mode="matrix_corrected", reference_element="Si",
+                              peak_extraction="net_window")
+    r2 = Pipeline(groups=2, components=4, seed=0, reference=_ref(), reference_element="Si",
+                  beam_energy_kev=13.55, composition_rules=rules2).run(_map(0))
+    assert r2.config["composition_rules"]["peak_extraction"] == "net_window"
+
+
 def test_corrected_composition_reaches_reliability_and_matching(tmp_path):
     """The CORRECTED composition (not the uncorrected one) is what gets graded and matched:
     the result's quant wt% equals a standalone matrix-corrected quant of the same clusters."""

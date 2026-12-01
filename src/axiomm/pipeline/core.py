@@ -410,11 +410,22 @@ class Pipeline:
     def _quantify_and_match(self, payload, means, reference, cfg, diagnostics,
                             *, raw_payload=None, clustering=None):
         cations, signal_axis = self._cations_for_quant(payload, reference, cfg, diagnostics)
-        peaks = measure_peaks(means, signal_axis, reference)
+        rules = getattr(cfg, "composition_rules", None)
+        corrected = rules is not None and getattr(rules, "kfactor_mode", None) == "matrix_corrected"
+        # The corrected (semi-quant accuracy) path uses the constrained local-fit extractor by
+        # default: a fixed energy window captures an energy-dependent fraction of each line and
+        # biases cation ratios; the local fit removes that. The default/uncorrected path keeps the
+        # frozen net-intensity extractor (so its composition is unchanged).
+        measurer = None
+        if corrected and getattr(rules, "peak_extraction", "net_window") == "local_fit":
+            from axiomm.analysis.peaks.local_fit import LocalFitConfig, LocalFitMeasurer
+            measurer = LocalFitMeasurer(LocalFitConfig(
+                noise_kev=rules.resolution_noise_kev, fano=rules.resolution_fano,
+                window_sigma=rules.peak_fit_window_sigma))
+        peaks = measure_peaks(means, signal_axis, reference, measurer=measurer)
 
         quant_elements = self._quant_elements(reference, reference.element_refs(cations))
-        rules = getattr(cfg, "composition_rules", None)
-        if rules is not None and getattr(rules, "kfactor_mode", None) == "matrix_corrected":
+        if corrected:
             # Opt-in matrix/detector-corrected composition. The frozen uncorrected
             # path (else branch) is unchanged. Each cluster's peak set is quantified
             # with its own iteratively refined effective k-factors.

@@ -73,6 +73,13 @@ class CompositionRules:
     max_correction_factor: float = 1.0e3            # cap 1/(eff*A); above => not reliably correctable
     iterations: int = 25                            # cap; the self-consistent loop typically converges in ~10
     tol: float = 1e-4
+    # peak extraction for the corrected composition. "local_fit" (default) fits a fixed-centre,
+    # fixed-sigma(E) Gaussian on a local linear background, removing the fixed-window fraction bias
+    # that inflates low-energy lines; "net_window" is the legacy flanking-window net.
+    peak_extraction: str = "local_fit"
+    resolution_noise_kev: float = 0.05              # detector sigma(E)=sqrt(noise^2 + fano*eps*E)
+    resolution_fano: float = 0.114
+    peak_fit_window_sigma: float = 2.5              # local-fit half-window in units of sigma(E)
     # per-setting origin for the geometry fields: {field: "user"|"metadata"|"assumption"}.
     # None => every geometry field is an assumption (the honest default). Built by resolve().
     sources: dict | None = None
@@ -94,6 +101,11 @@ class CompositionRules:
             raise PayloadValidationError("sample_thickness_mg_cm2 must be > 0 or None (infinite).")
         if int(self.iterations) < 1:
             raise PayloadValidationError("iterations must be >= 1.")
+        if self.peak_extraction not in ("local_fit", "net_window"):
+            raise PayloadValidationError(
+                f"peak_extraction must be 'local_fit' or 'net_window'; got {self.peak_extraction!r}.")
+        if float(self.peak_fit_window_sigma) <= 0:
+            raise PayloadValidationError("peak_fit_window_sigma must be > 0.")
         if self.sources is not None:
             if not isinstance(self.sources, dict):
                 raise PayloadValidationError("sources must be a dict {field: origin} or None.")

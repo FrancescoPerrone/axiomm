@@ -182,6 +182,14 @@ the result config (`result.config["composition_geometry_provenance"]`) and survi
 - **The instrument parameters above are declared assumptions, not read from the
   file.** The correction is only as good as they are; supply your beamline's real
   geometry, window and air path.
+- **Extraction.** The corrected path uses a constrained **local-fit** extractor by
+  default (`peak_extraction="local_fit"`): a fixed-centre, fixed-σ(E) Gaussian on a
+  local linear background. A fixed integration window captures an energy-dependent
+  *fraction* of each line (detector resolution grows with energy), biasing cation
+  ratios of lines at different energies; the local fit removes that. `σ(E)` comes from
+  a detector-resolution model (`resolution_noise_kev`, `resolution_fano`); set
+  `peak_extraction="net_window"` for the legacy flanking-window net. The default
+  (uncorrected) pipeline is unaffected.
 - **Low-energy guard.** Lines below `min_corrected_line_kev` (default 1.0 keV) are
   excluded from the correction rather than over-amplified; the chosen reference
   element must survive the guard or the call raises.

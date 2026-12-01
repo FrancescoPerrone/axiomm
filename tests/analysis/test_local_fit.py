@@ -1,0 +1,78 @@
+"""Tests for the constrained local-fit peak backend (opt-in; corrected-composition path).
+
+The key property: a fixed energy window captures an energy-dependent FRACTION of each line
+(detector resolution grows with energy), biasing the ratio of lines at different energies; the
+local fit removes that bias. These tests pin the bias removal, coherence, config, and wiring.
+"""
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import pytest
+
+from axiomm.analysis.errors import PayloadValidationError
+from axiomm.analysis.peaks import LocalFitConfig, LocalFitMeasurer, NetIntensityMeasurer, get_peak_measurer
+
+NOISE, FANO, EPS = 0.05, 0.114, 3.85e-3
+
+
+class _Ax:
+    def __init__(self, n, scale, offset, units="keV"):
+        self.size, self.scale, self.offset, self.units = n, scale, offset, units
+
+
+def _sigma(e):
+    return math.sqrt(NOISE ** 2 + FANO * EPS * e)
+
+
+def _two_line_spectrum(a_si=4000.0, a_fe=120000.0, gain=0.01, nch=1000):
+    """A low-energy Si line and a high-energy Fe line with KNOWN integrated areas."""
+    e = gain * np.arange(nch)
+    y = 2.0 * np.ones(nch)
+    for cen, area in ((1.740, a_si), (6.404, a_fe)):
+        s = _sigma(cen)
+        y = y + area * np.exp(-0.5 * ((e - cen) / s) ** 2) / (s * math.sqrt(2 * math.pi)) * gain
+    rng = np.random.default_rng(3)
+    return rng.poisson(y).astype(float), e, gain
+
+
+def test_local_fit_removes_fixed_window_energy_fraction_bias():
+    y, _e, gain = _two_line_spectrum()
+    lines = {"Si": 1.740, "Fe": 6.404}
+    ax = _Ax(y.size, gain, 0.0)
+    truth_ratio = 4000.0 / 120000.0
+
+    net = {m.label: m.net for m in NetIntensityMeasurer().measure(y, ax, lines).measurements}
+    lf = {m.label: m.net for m in LocalFitMeasurer().measure(y, ax, lines).measurements}
+    net_ratio = net["Si"] / net["Fe"]
+    lf_ratio = lf["Si"] / lf["Fe"]
+    # the fixed window inflates Si/Fe substantially; the local fit recovers truth within ~8%
+    assert net_ratio > truth_ratio * 1.15                       # biased high
+    assert abs(lf_ratio - truth_ratio) / truth_ratio < 0.08     # unbiased
+
+
+def test_local_fit_net_not_exceeding_gross():
+    y, _e, gain = _two_line_spectrum()
+    for m in LocalFitMeasurer().measure(y, _Ax(y.size, gain, 0.0), {"Si": 1.740, "Fe": 6.404}).measurements:
+        assert 0.0 <= m.net <= m.gross
+        assert m.background >= 0.0
+
+
+def test_local_fit_out_of_range_line_marked():
+    y, _e, gain = _two_line_spectrum()
+    res = LocalFitMeasurer().measure(y, _Ax(y.size, gain, 0.0), {"HiZ": 15.0})  # above the 0-10 keV axis
+    assert res.measurements[0].in_range is False and res.measurements[0].net == 0.0
+
+
+def test_local_fit_config_validation():
+    for bad in ({"fano": 0.0}, {"eps_kev": -1.0}, {"window_sigma": 0.0}, {"noise_kev": -0.1}):
+        with pytest.raises(PayloadValidationError):
+            LocalFitConfig(**bad)
+
+
+def test_local_fit_registered_and_provenance_backend():
+    assert get_peak_measurer("local_fit") is LocalFitMeasurer
+    y, _e, gain = _two_line_spectrum()
+    res = LocalFitMeasurer().measure(y, _Ax(y.size, gain, 0.0), {"Fe": 6.404})
+    assert res.provenance.backend == "local_fit"
