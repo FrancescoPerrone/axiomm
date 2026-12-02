@@ -291,10 +291,14 @@ def test_secondary_correction_record_reaches_provenance_and_round_trips(tmp_path
     rec2 = load_result(tmp_path / "out").quantification[0].provenance.params["composition_correction"]
     assert rec2["requested_mode"] == "matrix_corrected"
     assert rec2["instrument_assumptions"]["takeoff_deg"]["unit"] == "deg"
-    # report builds with secondary enabled
+    # report builds with secondary enabled AND its content reflects the actual correction mode
     assert (tmp_path / "out").exists()
     report = r.write_report(tmp_path / "report.html", overwrite=True)
     assert report.stat().st_size > 0
+    html = report.read_text().lower()
+    assert "matrix" in html and "corrected" in html           # not mislabelled 'uncorrected'
+    if rec["secondary_applied"]:
+        assert "secondary fluorescence" in html
 
 
 def test_secondary_unavailable_downgrades_reliability_and_flags(monkeypatch):

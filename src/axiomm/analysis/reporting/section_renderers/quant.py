@@ -54,13 +54,42 @@ class QuantSection:
                 else:
                     wt_el = wt_ox = "NA"      # no measurement: never a fabricated 0 wt%
                 rows.append([cid, el, wt_el, wt_ox, status.get(el, "")])
+        caption, mode_note = _correction_note(result.quantification)
         table = Table(["cluster", "element", "wt% element", "wt% oxide", "observed as"],
-                      rows, "uncorrected wt% estimate")
-        note = ("Uncorrected sensitivity-ratio estimate (no matrix correction) — an "
-                "exploratory read-out, not a standards-validated composition. "
-                "'NA' marks an element with no measurement (not excited, or its line outside "
+                      rows, caption)
+        tail = (" 'NA' marks an element with no measurement (not excited, or its line outside "
                 "the spectral window); 'measured_zero' is a genuine zero.")
-        return ReportSection("quant", "Quantification", [note, table])
+        return ReportSection("quant", "Quantification", [mode_note + tail, table])
+
+
+def _correction_note(quants) -> tuple[str, str]:
+    """(table caption, prose note) reflecting the ACTUAL correction recorded in the quant
+    provenance — so a corrected / secondary-fluorescence run is not mislabelled 'uncorrected'."""
+    rec = {}
+    for q in quants:
+        params = getattr(getattr(q, "provenance", None), "params", None) or {}
+        if params.get("composition_correction"):
+            rec = params["composition_correction"]
+            break
+    if not rec:
+        return ("uncorrected wt% estimate",
+                "Uncorrected sensitivity-ratio estimate (no matrix correction) — an exploratory "
+                "read-out, not a standards-validated composition.")
+    if rec.get("secondary_applied"):
+        sec = rec.get("secondary_fluorescence", {}) or {}
+        backend = sec.get("backend", "fisx")
+        return ("matrix + secondary-fluorescence corrected (semi-quant)",
+                f"Matrix/detector-corrected composition WITH inter-element secondary fluorescence "
+                f"(opt-in, via {backend}) — semi-quantitative (geometry/detector are declared "
+                f"assumptions, not metadata), not a standards-validated composition.")
+    base = ("matrix/detector-corrected (semi-quant)",
+            "Matrix/detector-corrected composition (opt-in) — semi-quantitative (geometry/detector "
+            "are declared assumptions, not metadata), not a standards-validated composition.")
+    if rec.get("secondary_requested") and not rec.get("secondary_applied"):
+        return (base[0] + "; secondary fluorescence requested but NOT applied",
+                base[1] + " Secondary fluorescence was requested but could not be computed, so it "
+                "was not applied; the composition is exploratory for those clusters.")
+    return base
 
 
 __all__ = ["QuantSection"]
