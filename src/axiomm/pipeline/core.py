@@ -448,15 +448,18 @@ class Pipeline:
                 f"matrix-corrected composition (opt-in, {len(quant)} clusters); "
                 "detector/geometry parameters are declared assumptions, not metadata — "
                 "semi-quantitative, not standards-validated."))
+            unconverged_ids = {cid for cid, _ in unconverged}
             if unconverged:
                 # Explicit signal: the self-consistent loop did not converge for some clusters.
-                # The composition is still returned, but flagged as not reliably corrected.
+                # The composition is still returned (as exploratory only), never as a reportable
+                # corrected estimate, and cannot drive a confident mineral assignment (below).
                 diagnostics.append(Diagnostic(
                     "warning", "composition_correction_not_converged",
                     f"matrix correction did not converge for {len(unconverged)} cluster(s) "
                     f"(max residual wt% {max((d for _, d in unconverged if d is not None), default=float('nan')):.3g}); "
-                    "treat their corrected composition as unreliable — raise iterations or widen tol."))
+                    "their corrected composition is exploratory only — raise iterations or widen tol."))
         else:
+            unconverged_ids = set()
             k = compute_k_factors(reference.element_refs(cations),
                                   excitation_kev=cfg.beam_energy_kev, reference=cfg.reference_element)
             quant = quantify_cluster_means(list(peaks), k, quant_elements, reference_name=reference.name)
@@ -472,6 +475,17 @@ class Pipeline:
         reliability = assess_cluster_reliability(
             list(quant), means, config=cfg.reliability or ReliabilityConfig(),
             counting_nets=counting_nets)
+        # Downstream enforcement of correction failure: a non-converged corrected cluster can never
+        # be a 'reportable_estimate' (so matching cannot make a confident assignment from it); it is
+        # downgraded to 'exploratory_only', preserving the exploratory composition.
+        if unconverged_ids:
+            import dataclasses as _dc
+            reliability = [
+                (_dc.replace(r, cluster_status="exploratory_only",
+                             reasons=tuple(r.reasons) + ("matrix correction did not converge",))
+                 if (int(r.cluster_id) in unconverged_ids and r.cluster_status == "reportable_estimate")
+                 else r)
+                for r in reliability]
 
         from axiomm.analysis.mineralogy.match import MatchConfig, match_clusters
         minerals = match_clusters(list(quant), reference, reliabilities=list(reliability),

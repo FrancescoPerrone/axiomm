@@ -65,6 +65,17 @@ def test_local_fit_out_of_range_line_marked():
     assert res.measurements[0].in_range is False and res.measurements[0].net == 0.0
 
 
+def test_local_fit_insufficient_channels_is_unavailable_not_zero():
+    # a coarse axis puts < 4 channels in the fit window -> explicit unavailable (in_range False),
+    # NOT a measured zero, with an insufficient_channels diagnostic.
+    y = np.full(60, 5.0)
+    y[30] += 500.0
+    res = LocalFitMeasurer().measure(y, _Ax(y.size, 0.5, 0.0), {"Fe": 6.404})  # 0.5 keV/ch -> ~2 ch window
+    m = res.measurements[0]
+    assert m.in_range is False and m.net == 0.0 and m.n_channels < 4
+    assert any(d.code == "insufficient_channels" for d in res.diagnostics)
+
+
 def test_local_fit_config_validation():
     for bad in ({"fano": 0.0}, {"eps_kev": -1.0}, {"window_sigma": 0.0}, {"noise_kev": -0.1}):
         with pytest.raises(PayloadValidationError):

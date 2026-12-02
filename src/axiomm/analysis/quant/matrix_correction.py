@@ -94,6 +94,10 @@ class CompositionRules:
     resolution_noise_kev: float = 0.05              # detector sigma(E)=sqrt(noise^2 + fano*eps*E)
     resolution_fano: float = 0.114
     peak_fit_window_sigma: float = 2.5              # local-fit half-window in units of sigma(E)
+    # opt-in: subtract a lower-Z element's K-beta contribution from a K-alpha window it overlaps
+    # (e.g. K K-beta 3.59 keV under Ca K-alpha 3.69). Default off: on GSD-1G it is ~net-neutral on
+    # the aggregate (it reduces Ca/Fe & Ca/Si but raises K/Ca), though it removes a real interference.
+    correct_kbeta_overlap: bool = False
     # per-setting origin for the geometry fields: {field: "user"|"metadata"|"assumption"}.
     # None => every geometry field is an assumption (the honest default). Built by resolve().
     sources: dict | None = None
@@ -263,6 +267,50 @@ def effective_k_factors(elements, *, excitation_kev, reference, mass_fractions_b
                       diagnostics=list(base.diagnostics))
 
 
+def _apply_kbeta_overlap_correction(peaks, elements, xl, rules):
+    """Subtract a lower-Z element's K-beta area from any K-alpha window it overlaps.
+
+    For element X with measured K-alpha net N, its K-beta area is ``N * RadRate(KB)/RadRate(KA)``.
+    The fraction that leaks into a nearby line's fixed-centre Gaussian fit is the overlap of two
+    equal-sigma Gaussians separated by delta: ``exp(-delta^2 / (4 sigma^2))``. Returns an adjusted
+    PeakMeasurementSet (net-space only); non-interfered lines are unchanged.
+    """
+    from axiomm.analysis.peaks.models import PeakMeasurement, PeakMeasurementSet
+    by_sym = {m.label: m for m in peaks.measurements}
+    nets = {m.label: float(m.net) for m in peaks.measurements}
+    adj = dict(nets)
+
+    def sigma(e_kev):
+        return math.sqrt(rules.resolution_noise_kev ** 2
+                         + rules.resolution_fano * 3.85e-3 * max(e_kev, 0.1))
+
+    for e in elements:
+        if e.symbol == "O" or e.symbol not in nets or nets[e.symbol] <= 0:
+            continue
+        z = int(getattr(e, "atomic_number", 0))
+        try:
+            ekb = xl.LineEnergy(z, xl.KB_LINE)
+            ratio = xl.RadRate(z, xl.KB_LINE) / xl.RadRate(z, xl.KA_LINE)
+        except Exception:
+            continue
+        if ekb <= 0 or ratio <= 0:
+            continue
+        kbeta_area = nets[e.symbol] * ratio
+        for m in peaks.measurements:
+            if m.label == e.symbol:
+                continue
+            delta = abs(float(m.center_kev) - ekb)
+            sig = sigma(float(m.center_kev))
+            if delta < 3.0 * sig:                       # within overlap reach of the Ka window
+                overlap = math.exp(-(delta ** 2) / (4.0 * sig ** 2))
+                adj[m.label] = max(adj[m.label] - kbeta_area * overlap, 0.0)
+
+    out = tuple(PeakMeasurement(m.label, m.center_kev, adj[m.label], m.gross, m.background,
+                                m.n_channels, m.in_range) for m in peaks.measurements)
+    return PeakMeasurementSet(measurements=out, provenance=peaks.provenance,
+                              diagnostics=list(peaks.diagnostics))
+
+
 def quantify_matrix_corrected(peaks, elements, *, excitation_kev, reference,
                               rules: CompositionRules):
     """Iterate the frozen quantify() with matrix+detector-corrected effective k-factors.
@@ -273,6 +321,8 @@ def quantify_matrix_corrected(peaks, elements, *, excitation_kev, reference,
     if _import_xraylib() is None:  # pragma: no cover - import guards upstream
         raise AnalysisDependencyError("xraylib is required for matrix_corrected quantification.")
     xl = _import_xraylib()
+    if getattr(rules, "correct_kbeta_overlap", False):
+        peaks = _apply_kbeta_overlap_correction(peaks, elements, xl, rules)
     # Low-energy guard: lines below min_corrected_line_kev, or whose effective
     # sensitivity is suppressed beyond max_correction_factor, are NOT reliably
     # correctable (their tiny signal would be amplified into noise). Exclude them

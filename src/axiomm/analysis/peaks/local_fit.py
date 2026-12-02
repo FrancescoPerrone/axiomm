@@ -99,8 +99,13 @@ class LocalFitMeasurer:
             mask = (energy >= center - w) & (energy <= center + w)
             n_peak = int(mask.sum())
             if n_peak < 4:
-                # too few channels to fit a 3-parameter local model: abstain to a zero net
-                measurements.append(PeakMeasurement(label, center, 0.0, 0.0, 0.0, n_peak, True))
+                # too few channels to fit the 3-parameter local model: explicit UNAVAILABLE /
+                # insufficient-evidence status (in_range=False), NOT a measured zero.
+                diagnostics.append(Diagnostic(
+                    "info", "insufficient_channels",
+                    f"line {label!r} at {center} keV has only {n_peak} channels in its fit window "
+                    f"(< 4 needed); reported as unavailable, not measured-zero."))
+                measurements.append(PeakMeasurement(label, center, 0.0, 0.0, 0.0, n_peak, False))
                 continue
 
             x = energy[mask]

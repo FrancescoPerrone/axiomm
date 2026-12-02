@@ -243,6 +243,29 @@ def test_geometry_provenance_round_trips_through_save_load(tmp_path):
     assert gp2["takeoff_deg"]["unit"] == "deg" and gp2["peak_extraction"]["value"] == "local_fit"
 
 
+def test_non_convergence_blocks_confident_assignment_and_round_trips(tmp_path):
+    """With otherwise-strong evidence, a non-converged correction must NOT yield a reportable
+    corrected estimate or a confident mineral assignment: the cluster is downgraded to
+    exploratory_only, matching abstains, cluster id 0 is preserved, and it survives save/load."""
+    pytest.importorskip("sklearn")
+    pytest.importorskip("xraylib")
+    from axiomm.analysis.quant import CompositionRules
+    from axiomm.pipeline import load_result
+    rules = CompositionRules(kfactor_mode="matrix_corrected", reference_element="Si",
+                             iterations=1, tol=1e-12)                     # force non-convergence
+    r = Pipeline(groups=2, components=4, seed=0, reference=_ref(), reference_element="Si",
+                 beam_energy_kev=13.55, composition_rules=rules).run(_map(0))
+    assert any(d.code == "composition_correction_not_converged" for d in r.diagnostics)
+    # every non-converged cluster is exploratory_only (not reportable) and gets no confident species
+    assert all(rel.cluster_status != "reportable_estimate" for rel in r.reliability)
+    assert all(len(getattr(m, "candidates", ()) or ()) == 0 for m in r.minerals)
+    ids = {int(getattr(m, "cluster_id", -1)) for m in r.minerals}
+    assert 0 in ids                                                       # cluster id 0 preserved
+    r.save(tmp_path / "out")
+    loaded = load_result(tmp_path / "out")
+    assert any(d.code == "composition_correction_not_converged" for d in loaded.diagnostics)
+
+
 def test_matrix_correction_non_convergence_is_flagged():
     """A too-tight budget (1 iteration, impossible tol) must raise an explicit warning
     diagnostic rather than silently returning an unconverged composition as reliable."""
