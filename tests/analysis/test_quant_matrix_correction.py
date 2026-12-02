@@ -112,6 +112,113 @@ def test_secondary_fluorescence_reduces_enhanced_element_and_credits_fisx():
     assert CompositionRules().secondary_fluorescence is False
 
 
+def test_secondary_fluorescence_rejects_unsupported_domain():
+    # The initial implementation is Ka-only and thick-sample-only; an L-line element or a finite
+    # sample thickness must be rejected BEFORE quantification, not silently approximated.
+    pytest.importorskip("fisx")
+    peaks = _peaks([("Si", 1.740, 2000.0), ("Ca", 3.692, 8000.0), ("Fe", 6.404, 60000.0)])
+    ba = ElementRef("Ba", 4.466, 137.327, 56, ("BaO", 1, 1), "La")   # L-line
+    with pytest.raises(PayloadValidationError, match="K-alpha"):
+        quantify_matrix_corrected(
+            _peaks([("Ba", 4.466, 5000.0), ("Fe", 6.404, 60000.0)]), [ba, FE, OXY],
+            excitation_kev=EXC, reference="Fe",
+            rules=CompositionRules(kfactor_mode="matrix_corrected", reference_element="Fe",
+                                   secondary_fluorescence=True))
+    with pytest.raises(PayloadValidationError, match="thick-sample"):
+        quantify_matrix_corrected(
+            peaks, [SI, CA, FE, OXY], excitation_kev=EXC, reference="Fe",
+            rules=CompositionRules(kfactor_mode="matrix_corrected", reference_element="Fe",
+                                   secondary_fluorescence=True, sample_thickness_mg_cm2=50.0))
+
+
+def test_secondary_fluorescence_empty_matrix_is_established_unity_not_failure():
+    # The valid unity limiting case: an empty matrix has nothing to self-enhance from, so every
+    # factor is a PHYSICALLY ESTABLISHED 1.0 with status "computed" — distinct from an "unavailable"
+    # failure, which must never be reported as a successful unity correction.
+    pytest.importorskip("fisx")
+    from axiomm.analysis.quant.matrix_correction import _import_xraylib, _secondary_enhancement
+    rules = CompositionRules(kfactor_mode="matrix_corrected", reference_element="Fe",
+                             secondary_fluorescence=True)
+    factors, statuses = _secondary_enhancement({}, EXC, rules, [SI, CA, FE], _import_xraylib())
+    assert factors == {"Si": 1.0, "Ca": 1.0, "Fe": 1.0}
+    assert set(statuses.values()) == {"computed"}
+
+
+def test_secondary_fluorescence_convention_and_ordering_recorded():
+    # On a real matrix Fe (the highest K line) is enhanced least and Ca most, all "computed"; and
+    # the recorded convention names the Ka transitions, the primary+secondary+tertiary contributions
+    # and the exclusion of the detector 'efficiency' factor.
+    pytest.importorskip("fisx")
+    peaks = _peaks([("Si", 1.740, 2000.0), ("Ca", 3.692, 8000.0), ("Fe", 6.404, 60000.0)])
+    _q, _k, info = quantify_matrix_corrected(
+        peaks, [SI, CA, FE, OXY], excitation_kev=EXC, reference="Fe",
+        rules=CompositionRules(kfactor_mode="matrix_corrected", reference_element="Fe",
+                               secondary_fluorescence=True))
+    sec = info["secondary_fluorescence"]
+    assert sec["applied"] is True and sec["status"] == "computed"
+    assert set(sec["enhancement_status"].values()) == {"computed"}
+    assert sec["enhancement_factors"]["Ca"] > sec["enhancement_factors"]["Fe"]   # Ca enhanced most
+    assert sec["enhancement_factors"]["Fe"] == pytest.approx(1.0, abs=0.05)      # highest line ~ unity
+    assert sec["transitions"] == ["KL2", "KL3"] and sec["emission_family"] == "Ka"
+    assert "tertiary" in sec["excitation_contributions"]
+    assert "efficiency" in sec["convention"]
+
+
+def test_secondary_unavailable_is_not_applied_as_silent_unity(monkeypatch):
+    # A per-line fisx calculation that comes back "unavailable" must NOT be substituted by unity:
+    # the correction is left UNAPPLIED, flagged incomplete, and the composition equals the
+    # secondary-OFF composition (no silent correction).
+    import axiomm.analysis.quant.matrix_correction as mc
+    peaks = _peaks([("Si", 1.740, 2000.0), ("Ca", 3.692, 8000.0), ("Fe", 6.404, 60000.0)])
+    els = [SI, CA, FE, OXY]
+    base_rules = dict(kfactor_mode="matrix_corrected", reference_element="Fe")
+    q_off, _k, _i = quantify_matrix_corrected(
+        peaks, els, excitation_kev=EXC, reference="Fe", rules=CompositionRules(**base_rules))
+
+    def _one_unavailable(mf, exc, rules, k_elems, xl):
+        factors = {e.symbol: (2.0 if e.symbol == "Ca" else 1.0) for e in k_elems}
+        factors["Si"] = None                                   # one line could not be computed
+        statuses = {e.symbol: ("unavailable" if e.symbol == "Si" else "computed") for e in k_elems}
+        return factors, statuses
+
+    monkeypatch.setattr(mc, "_secondary_enhancement", _one_unavailable)
+    q_on, _k2, info = quantify_matrix_corrected(
+        peaks, els, excitation_kev=EXC, reference="Fe",
+        rules=CompositionRules(secondary_fluorescence=True, **base_rules))
+    sec = info["secondary_fluorescence"]
+    assert sec["applied"] is False and sec["status"] == "unavailable"
+    assert sec["enhancement_status"]["Si"] == "unavailable"
+    assert info["correction_incomplete"] is True
+    # unapplied -> composition identical to the secondary-OFF run (NOT a unity-corrected variant)
+    assert q_on.wt_percent_element["Ca"] == pytest.approx(q_off.wt_percent_element["Ca"], rel=1e-9)
+
+
+def test_composition_correction_provenance_block_and_physical_model():
+    # Item 4: every corrected QuantResult carries a machine-readable correction record, and the
+    # physical_model reflects secondary fluorescence ONLY when it was actually applied.
+    pytest.importorskip("fisx")
+    peaks = _peaks([("Si", 1.740, 2000.0), ("Ca", 3.692, 8000.0), ("Fe", 6.404, 60000.0)])
+    els = [SI, CA, FE, OXY]
+    q_off, _k, _i = quantify_matrix_corrected(
+        peaks, els, excitation_kev=EXC, reference="Fe",
+        rules=CompositionRules(kfactor_mode="matrix_corrected", reference_element="Fe"))
+    rec_off = q_off.provenance.params["composition_correction"]
+    assert rec_off["applied_mode"] == "matrix_corrected" and rec_off["secondary_requested"] is False
+    assert set(rec_off["effective_sensitivities"]) >= {"Si", "Ca", "Fe"}
+    assert rec_off["instrument_assumptions"]["incidence_deg"]["unit"] == "deg"
+    assert "NO secondary fluorescence" in q_off.provenance.params["physical_model"]
+
+    q_on, _k2, _i2 = quantify_matrix_corrected(
+        peaks, els, excitation_kev=EXC, reference="Fe",
+        rules=CompositionRules(kfactor_mode="matrix_corrected", reference_element="Fe",
+                               secondary_fluorescence=True))
+    rec_on = q_on.provenance.params["composition_correction"]
+    assert rec_on["applied_mode"] == "matrix_corrected+secondary_fluorescence"
+    assert rec_on["secondary_applied"] is True
+    assert rec_on["secondary_fluorescence"]["enhancement_status"]["Ca"] == "computed"
+    assert "secondary fluorescence (fisx)" in q_on.provenance.params["physical_model"]
+
+
 def test_absorption_factor_thin_vs_thick_limits():
     # F7 limiting cases: a thicker sample absorbs at least as much as a thinner one,
     # and a finite thick sample approaches the infinite-thickness factor.

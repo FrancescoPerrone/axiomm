@@ -221,6 +221,29 @@ def _absorption_factor(xl, e_emit, e_exc, mass_by_z, rules: CompositionRules) ->
 
 _FISX_ELEMENTS = None
 
+# --- secondary-fluorescence correction: supported domain -------------------------------------
+# This initial implementation is deliberately bounded and the bound is ENFORCED (not silently
+# applied outside it): K-alpha emission only (KL2+KL3), thick/infinite sample only. An L-line or
+# a finite sample thickness is rejected before quantification rather than mis-corrected. The
+# reference matrix density below is representative of a silicate glass; it does not enter the
+# enhancement, which is a ratio of production contributions at a single line (see below).
+_SECONDARY_FAMILY = "Ka"
+_SECONDARY_KA_TRANSITIONS = ("KL2", "KL3")
+_SECONDARY_REF_DENSITY = 2.8                     # g/cm^3, representative silicate (ratio-invariant)
+# fisx secondary=2 includes up to TERTIARY inter-element excitation; the enhancement sums the
+# primary/secondary/tertiary PRODUCTION contributions (NOT the 'rate' field, which fisx multiplies
+# by detector 'efficiency'); the ratio is therefore detector/solid-angle independent and must not
+# be folded into the separate detector-efficiency correction.
+_SECONDARY_FISX_ORDER = 2
+_SECONDARY_CONTRIBUTIONS = ("primary", "secondary", "tertiary")
+
+_MATRIX_PHYSICAL_MODEL = (
+    "S_eff = S_prod * detector_eff(E) * matrix_A(E); "
+    "primary fluorescence + emission-absorption; NO secondary fluorescence")
+_SECONDARY_PHYSICAL_MODEL = (
+    "S_eff = S_prod * detector_eff(E) * matrix_A(E) * secondary_enh; "
+    "primary fluorescence + emission-absorption + inter-element secondary fluorescence (fisx)")
+
 
 def _fisx_elements():
     """The fisx fundamental-parameters element library (PyMca's engine), initialised once."""
@@ -238,11 +261,57 @@ def _fisx_elements():
     return _FISX_ELEMENTS
 
 
+def _validate_secondary_domain(rules: CompositionRules, k_elems) -> None:
+    """Reject secondary-fluorescence requests outside the supported Ka-only / thick-sample domain.
+
+    Raised BEFORE quantification so an unsupported combination fails explicitly rather than being
+    silently approximated by the Ka/thick-sample model.
+    """
+    bad = sorted(e.symbol for e in k_elems if getattr(e, "emission_line", "Ka") != _SECONDARY_FAMILY)
+    if bad:
+        raise PayloadValidationError(
+            f"secondary_fluorescence is implemented for K-alpha ({_SECONDARY_FAMILY}) emission "
+            f"only; element(s) {bad} use a non-Ka line. Disable secondary_fluorescence, or "
+            f"restrict the corrected elements to Ka lines.")
+    if rules.sample_thickness_mg_cm2 is not None:
+        raise PayloadValidationError(
+            "secondary_fluorescence is implemented for the thick-sample (infinite-thickness) limit "
+            "only; sample_thickness_mg_cm2 is finite. Disable secondary_fluorescence, or set "
+            "sample_thickness_mg_cm2=None (thick).")
+
+
+def _secondary_meta() -> dict:
+    """The fixed convention record for the secondary enhancement (recorded in provenance)."""
+    import fisx as _fisx
+    return {
+        "backend": f"fisx {getattr(_fisx, '__version__', '?')} (PyMca fundamental-parameters engine)",
+        "emission_family": _SECONDARY_FAMILY,
+        "transitions": list(_SECONDARY_KA_TRANSITIONS),
+        "excitation_contributions": "+".join(_SECONDARY_CONTRIBUTIONS)
+                                    + f" (fisx secondary={_SECONDARY_FISX_ORDER}, up to tertiary)",
+        "convention": "enhancement = sum(primary+secondary+tertiary)/sum(primary) over KL2,KL3; "
+                      "production contributions only — the detector 'efficiency' factor in fisx "
+                      "'rate' is excluded so it is not double-counted with the detector correction",
+        "sample": "thick (infinite) limit; density representative, ratio-invariant",
+    }
+
+
 def _secondary_enhancement(mass_fractions_by_z, excitation_kev, rules, k_elems, xl):
-    """Per-line secondary-fluorescence enhancement (total/primary rate) via fisx, for the given
-    matrix + geometry + excitation. Returns ``{symbol: factor >= 1.0}``. fisx is credited by the
-    caller in provenance. Density/thickness cancel in the ratio (thick sample)."""
-    from fisx import Material, XRF
+    """Per-line Ka secondary-fluorescence enhancement via fisx, for the given matrix + geometry +
+    excitation.
+
+    Returns ``(factors, statuses)``:
+
+    * ``factors[sym]`` — the enhancement (>= 1.0) when computable, else ``None``.
+    * ``statuses[sym]`` — ``"computed"`` (a physically established value, including a genuine
+      unity when no higher-energy line excites the element), or ``"unavailable"`` (fisx returned
+      no usable transitions or a non-positive primary rate for this line).
+
+    A backend/library failure raises ``AnalysisDependencyError``; it is never converted into a
+    successful unity correction. No detector is set, so the production-contribution ratio is
+    independent of detector efficiency.
+    """
+    from fisx import XRF, Material
     el = _fisx_elements()
     comp = {}
     for z, frac in mass_fractions_by_z.items():
@@ -250,28 +319,47 @@ def _secondary_enhancement(mass_fractions_by_z, excitation_kev, rules, k_elems, 
             comp[xl.AtomicNumberToSymbol(int(z))] = float(frac)
     tot = sum(comp.values())
     if tot <= 0:
-        return {e.symbol: 1.0 for e in k_elems}
+        # No matrix to self-enhance from: a physically established unity, not a swallowed failure.
+        return ({e.symbol: 1.0 for e in k_elems},
+                {e.symbol: "computed" for e in k_elems})
     comp = {s: f / tot for s, f in comp.items()}
     name = "AXIOMM_SEC_MATRIX"
-    mat = Material(name, 2.8, 1.0)
+    mat = Material(name, _SECONDARY_REF_DENSITY, 1.0)
     mat.setComposition(comp)
     el.addMaterial(mat, errorOnReplace=0)
     xrf = XRF()
     xrf.setBeam(float(excitation_kev))
     xrf.setGeometry(float(rules.incidence_deg), float(rules.takeoff_deg))
-    xrf.setSample([[name, 2.8, 1.0]])
-    fl = xrf.getMultilayerFluorescence([f"{e.symbol} K" for e in k_elems], el,
-                                       secondary=2, useMassFractions=1)
-    out = {}
+    xrf.setSample([[name, _SECONDARY_REF_DENSITY, 1.0]])
+    # NB: no setDetector — the enhancement is a ratio of production contributions and must stay
+    # free of detector efficiency (which the separate detector correction already applies).
+    try:
+        fl = xrf.getMultilayerFluorescence([f"{e.symbol} K" for e in k_elems], el,
+                                           secondary=_SECONDARY_FISX_ORDER, useMassFractions=1)
+    except Exception as exc:                                  # pragma: no cover - backend failure
+        raise AnalysisDependencyError(
+            f"fisx secondary-fluorescence calculation failed: {exc}") from exc
+    factors, statuses = {}, {}
     for e in k_elems:
+        entry = fl.get(f"{e.symbol} K")
+        # fisx keys the result by line, then by LAYER INDEX (a dict {0: {...}} for a single layer,
+        # or a list); index 0 is our one sample layer.
         try:
-            layer = fl[f"{e.symbol} K"][0]
-            rate = sum(layer[t]["rate"] for t in ("KL2", "KL3") if t in layer)
-            prim = sum(layer[t]["primary"] for t in ("KL2", "KL3") if t in layer)
-            out[e.symbol] = (rate / prim) if prim > 0 else 1.0
-        except Exception:                                    # pragma: no cover
-            out[e.symbol] = 1.0
-    return out
+            layer = entry[0]
+        except (KeyError, IndexError, TypeError):
+            layer = None
+        trans = [t for t in _SECONDARY_KA_TRANSITIONS if layer and t in layer]
+        if not trans:
+            factors[e.symbol], statuses[e.symbol] = None, "unavailable"
+            continue
+        prim = sum(float(layer[t].get("primary") or 0.0) for t in trans)
+        total = sum(sum(float(layer[t].get(c) or 0.0) for c in _SECONDARY_CONTRIBUTIONS)
+                    for t in trans)
+        if prim <= 0:
+            factors[e.symbol], statuses[e.symbol] = None, "unavailable"
+            continue
+        factors[e.symbol], statuses[e.symbol] = (total / prim), "computed"
+    return factors, statuses
 
 
 def _mass_fractions_by_z(oxide_wt, elements, xl):
@@ -316,8 +404,7 @@ def effective_k_factors(elements, *, excitation_kev, reference, mass_fractions_b
     k = {sym: min(max(s_ref / s, 1.0 / cap), cap) for sym, s in s_eff.items()}
     prov = AnalysisProvenance(
         tool="quant", backend="kfactors_matrix_corrected",
-        params={"physical_model": "S_eff = S_prod * detector_eff(E) * matrix_A(E); "
-                                   "primary fluorescence + emission-absorption; NO secondary fluorescence",
+        params={"physical_model": _MATRIX_PHYSICAL_MODEL,
                 "assumptions": "geometry + detector parameters are configuration, not metadata",
                 "rules": asdict(rules), "excitation_kev": excitation_kev, "reference": reference})
     return KFactorSet(k_factors=k, sensitivities=s_eff, reference_element=reference,
@@ -362,21 +449,44 @@ def quantify_matrix_corrected(peaks, elements, *, excitation_kev, reference,
     history = []
     delta = float("inf")
     secondary = bool(getattr(rules, "secondary_fluorescence", False))
-    enhancement = None
+    if secondary:
+        # Reject unsupported combinations BEFORE quantifying, rather than silently approximating
+        # them with the Ka-only / thick-sample model.
+        _validate_secondary_domain(rules, k_elems)
+    sec_factors: dict | None = None
+    sec_statuses: dict | None = None
+    sec_meta: dict | None = None
+    sec_applied = False
+    sec_status = "not_requested"
     for it in range(rules.iterations):
         mf = _mass_fractions_by_z(q.wt_percent_oxide, elements, xl)
         k = effective_k_factors(k_elems, excitation_kev=excitation_kev, reference=reference,
                                 mass_fractions_by_z=mf, rules=rules)
         if secondary:
-            # fold the fisx-computed secondary enhancement into the k-factors: the measured line is
-            # (primary + secondary), so C_i proportional to I_i / (S_i * enh_i); relative to the
-            # reference, k_i_eff = k_i * enh_ref / enh_i.
-            enhancement = _secondary_enhancement(mf, excitation_kev, rules, k_elems, xl)
-            e_ref = enhancement.get(reference, 1.0) or 1.0
-            kf = {s: (v * e_ref / (enhancement.get(s, 1.0) or 1.0)) for s, v in k.k_factors.items()}
-            se = {s: v * enhancement.get(s, 1.0) for s, v in k.sensitivities.items()}
-            import dataclasses as _dc
-            k = _dc.replace(k, k_factors=kf, sensitivities=se)
+            # fisx per-line enhancement = (primary+secondary+tertiary)/primary over KL2,KL3. Fold it
+            # into the k-factors relative to the reference: the measured line is enhanced, so
+            # C_i proportional to I_i / (S_i * enh_i), i.e. k_i_eff = k_i * enh_ref / enh_i.
+            sec_factors, sec_statuses = _secondary_enhancement(mf, excitation_kev, rules, k_elems, xl)
+            sec_meta = _secondary_meta()
+            incomplete = sorted(s for s, st in sec_statuses.items() if st != "computed")
+            if incomplete:
+                # A per-line calculation was unavailable: do NOT substitute a silent unity. Leave the
+                # correction UNAPPLIED, record the failure, and let the caller propagate it into the
+                # result status and downstream reliability. The primary-corrected composition stands.
+                sec_applied, sec_status = False, "unavailable"
+            else:
+                e_ref = sec_factors.get(reference) or 1.0
+                kf = {s: (v * e_ref / (sec_factors.get(s) or 1.0)) for s, v in k.k_factors.items()}
+                se = {s: v * (sec_factors.get(s) or 1.0) for s, v in k.sensitivities.items()}
+                prov2 = dataclasses.replace(k.provenance, params={
+                    **dict(k.provenance.params),
+                    "physical_model": _SECONDARY_PHYSICAL_MODEL,
+                    "secondary_fluorescence": {
+                        **sec_meta,
+                        "enhancement_factors": {s: round(float(v), 6)
+                                                for s, v in sec_factors.items()}}})
+                k = dataclasses.replace(k, k_factors=kf, sensitivities=se, provenance=prov2)
+                sec_applied, sec_status = True, "computed"
         q_new = quantify(peaks, k, elements)
         prev = dict(q.wt_percent_element)
         cur = dict(q_new.wt_percent_element)
@@ -387,17 +497,59 @@ def quantify_matrix_corrected(peaks, elements, *, excitation_kev, reference,
         if delta <= rules.tol:
             break
     # convergence is judged on the actual (unrounded) final delta, not the stored rounded value
+    converged = bool(delta <= rules.tol)
+    # the correction is "complete" only when it converged AND any requested secondary step applied
+    correction_incomplete = (not converged) or (secondary and not sec_applied)
     info = {"mode": "matrix_corrected", "iterations_run": len(history), "history": history,
-            "converged": bool(delta <= rules.tol), "final_max_delta_wt%": float(delta),
-            "termination": "tolerance" if delta <= rules.tol else "iteration_cap",
+            "converged": converged, "final_max_delta_wt%": float(delta),
+            "termination": "tolerance" if converged else "iteration_cap",
             "excluded_low_energy": excluded,
-            "corrected_elements": [e.symbol for e in k_elems]}
+            "corrected_elements": [e.symbol for e in k_elems],
+            "correction_incomplete": correction_incomplete}
     if secondary:
-        import fisx as _fisx
         info["secondary_fluorescence"] = {
-            "backend": f"fisx {getattr(_fisx, '__version__', '?')} (PyMca fundamental-parameters engine)",
-            "enhancement_factors": {s: round(float(v), 4) for s, v in (enhancement or {}).items()}}
+            "status": sec_status, "applied": sec_applied,
+            **(sec_meta or _secondary_meta()),
+            "enhancement_factors": {s: (round(float(v), 6) if v is not None else None)
+                                    for s, v in (sec_factors or {}).items()},
+            "enhancement_status": dict(sec_statuses or {})}
+    # Carry the full per-cluster correction record in the QuantResult provenance so it survives
+    # save/load, machine-readable export and reporting (not just the pipeline's convergence check).
+    q.provenance.params["composition_correction"] = _composition_correction_record(
+        rules=rules, k=k, info=info, secondary=secondary, sec_applied=sec_applied,
+        sec_status=sec_status, sec_meta=sec_meta, sec_factors=sec_factors,
+        sec_statuses=sec_statuses)
     return q, k, info
+
+
+def _composition_correction_record(*, rules, k, info, secondary, sec_applied, sec_status,
+                                   sec_meta, sec_factors, sec_statuses) -> dict:
+    """The per-cluster correction provenance block attached to each QuantResult."""
+    applied_mode = "matrix_corrected"
+    if secondary and sec_applied:
+        applied_mode = "matrix_corrected+secondary_fluorescence"
+    record = {
+        "requested_mode": "matrix_corrected",
+        "applied_mode": applied_mode,
+        "secondary_requested": bool(secondary),
+        "secondary_applied": bool(sec_applied),
+        "secondary_status": sec_status,
+        "converged": info["converged"],
+        "correction_incomplete": info["correction_incomplete"],
+        "final_max_delta_wt%": info["final_max_delta_wt%"],
+        "iterations_run": info["iterations_run"],
+        "corrected_elements": list(info["corrected_elements"]),
+        "effective_sensitivities": {s: float(v) for s, v in dict(k.sensitivities).items()},
+        "effective_k_factors": {s: float(v) for s, v in dict(k.k_factors).items()},
+        "instrument_assumptions": rules.geometry_provenance(),
+    }
+    if secondary:
+        record["secondary_fluorescence"] = {
+            **(sec_meta or _secondary_meta()),
+            "enhancement_factors": {s: (round(float(v), 6) if v is not None else None)
+                                    for s, v in (sec_factors or {}).items()},
+            "enhancement_status": dict(sec_statuses or {})}
+    return record
 
 
 __all__ = ["CompositionRules", "effective_k_factors", "quantify_matrix_corrected"]

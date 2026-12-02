@@ -153,7 +153,11 @@ def test_composition_rules_recorded_in_config_dict_and_round_trips(tmp_path):
 
 def _ref_overlap():
     """A reference with Ba La (4.47) overlapping Ti Ka (4.51) — below detector resolution."""
-    from axiomm.analysis.mineralogy.reference import ElementRef, MineralEndmember, MineralogyReference
+    from axiomm.analysis.mineralogy.reference import (
+        ElementRef,
+        MineralEndmember,
+        MineralogyReference,
+    )
     els = {
         "O": ElementRef("O", 0.525, 15.999, 8, None, "Ka"),
         "Si": ElementRef("Si", 1.740, 28.085, 14, ("SiO2", 1, 2), "Ka"),
@@ -247,8 +251,8 @@ def test_downgrade_unconverged_reliability_handles_cluster_zero_and_mixed():
     """Cluster id 0 is a valid id (the old `int(cid or -1)` mapped it to -1): a non-converged,
     otherwise-reportable cluster 0 must be downgraded; a converged reportable cluster must keep
     its status (mixed case)."""
-    from axiomm.pipeline.core import _downgrade_unconverged_reliability
     from axiomm.analysis.quant.reliability import ReliabilityReport
+    from axiomm.pipeline.core import _downgrade_unconverged_reliability
     rels = [
         ReliabilityReport(cluster_status="reportable_estimate", element_status={}, reasons=(), cluster_id=0),
         ReliabilityReport(cluster_status="reportable_estimate", element_status={}, reasons=(), cluster_id=1),
@@ -260,6 +264,63 @@ def test_downgrade_unconverged_reliability_handles_cluster_zero_and_mixed():
     assert "matrix correction did not converge" in by_id[0].reasons
     assert by_id[1].cluster_status == "reportable_estimate"              # converged cluster kept
     assert by_id[2].cluster_status == "exploratory_only"                # untouched
+
+
+def test_secondary_correction_record_reaches_provenance_and_round_trips(tmp_path):
+    """Item 4: the full per-cluster correction record (applied mode, backend, transitions,
+    enhancement factors/status, effective sensitivities, instrument assumptions) reaches the quant
+    provenance through a PUBLIC Pipeline run, survives save/load, and the report builds."""
+    pytest.importorskip("sklearn")
+    pytest.importorskip("xraylib")
+    pytest.importorskip("fisx")
+    from axiomm.analysis.quant import CompositionRules
+    from axiomm.pipeline import load_result
+    rules = CompositionRules(kfactor_mode="matrix_corrected", reference_element="Si",
+                             secondary_fluorescence=True)
+    r = Pipeline(groups=2, components=4, seed=0, reference=_ref(), reference_element="Si",
+                 beam_energy_kev=13.55, composition_rules=rules).run(_map(0))
+    rec = r.quantification[0].provenance.params["composition_correction"]
+    assert rec["requested_mode"] == "matrix_corrected" and rec["secondary_requested"] is True
+    assert set(rec["effective_sensitivities"]) >= {"Si"}
+    assert rec["instrument_assumptions"]["takeoff_deg"]["unit"] == "deg"
+    if rec["secondary_applied"]:                              # applied where a matrix was present
+        assert "fisx" in rec["secondary_fluorescence"]["backend"]
+        assert rec["applied_mode"] == "matrix_corrected+secondary_fluorescence"
+    # machine-readable export round-trip preserves the record
+    r.save(tmp_path / "out")
+    rec2 = load_result(tmp_path / "out").quantification[0].provenance.params["composition_correction"]
+    assert rec2["requested_mode"] == "matrix_corrected"
+    assert rec2["instrument_assumptions"]["takeoff_deg"]["unit"] == "deg"
+    # report builds with secondary enabled
+    assert (tmp_path / "out").exists()
+    report = r.write_report(tmp_path / "report.html", overwrite=True)
+    assert report.stat().st_size > 0
+
+
+def test_secondary_unavailable_downgrades_reliability_and_flags(monkeypatch):
+    """Item 3: when secondary fluorescence cannot be computed for a cluster, the correction is not
+    applied (no silent unity), a distinct diagnostic is raised, and the cluster is downgraded so it
+    cannot be a reportable corrected estimate."""
+    pytest.importorskip("sklearn")
+    pytest.importorskip("xraylib")
+    pytest.importorskip("fisx")
+    import axiomm.analysis.quant.matrix_correction as mc
+    from axiomm.analysis.quant import CompositionRules
+
+    def _unavailable(mf, exc, rules, k_elems, xl):
+        return ({e.symbol: None for e in k_elems},
+                {e.symbol: "unavailable" for e in k_elems})
+
+    monkeypatch.setattr(mc, "_secondary_enhancement", _unavailable)
+    rules = CompositionRules(kfactor_mode="matrix_corrected", reference_element="Si",
+                             secondary_fluorescence=True)
+    r = Pipeline(groups=2, components=4, seed=0, reference=_ref(), reference_element="Si",
+                 beam_energy_kev=13.55, composition_rules=rules).run(_map(0))
+    assert any(d.code == "secondary_fluorescence_unavailable" for d in r.diagnostics)
+    assert all(rel.cluster_status != "reportable_estimate" for rel in r.reliability)
+    # the record states it was requested but not applied — never a silent unity correction
+    rec = r.quantification[0].provenance.params["composition_correction"]
+    assert rec["secondary_requested"] is True and rec["secondary_applied"] is False
 
 
 def test_non_convergence_blocks_confident_assignment_and_round_trips(tmp_path):

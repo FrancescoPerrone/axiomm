@@ -449,16 +449,23 @@ class Pipeline:
             # path (else branch) is unchanged. Each cluster's peak set is quantified
             # with its own iteratively refined effective k-factors.
             from axiomm.analysis.quant import quantify_matrix_corrected
-            quant_list, k, unconverged = [], None, []
+            quant_list, k, unconverged, sec_unavailable = [], None, [], []
             for ps in peaks:
                 qc, k, info = quantify_matrix_corrected(
                     ps, quant_elements, excitation_kev=cfg.beam_energy_kev,
                     reference=cfg.reference_element, rules=rules)
                 quant_list.append(qc)
+                _cid = getattr(qc, "cluster_id", None)            # explicit None check: cluster 0 is valid
+                _cid = int(_cid) if _cid is not None else -1
                 if not info.get("converged", True):
-                    _cid = getattr(qc, "cluster_id", None)        # explicit None check: cluster 0 is valid
-                    unconverged.append((int(_cid) if _cid is not None else -1,
-                                        info.get("final_max_delta_wt%")))
+                    unconverged.append((_cid, info.get("final_max_delta_wt%")))
+                sec = info.get("secondary_fluorescence")
+                if sec is not None and not sec.get("applied", True):
+                    # secondary fluorescence was requested but a per-line fisx calculation was
+                    # unavailable; the correction was NOT applied (no silent unity) — record it.
+                    bad = sorted(s for s, st in sec.get("enhancement_status", {}).items()
+                                 if st != "computed")
+                    sec_unavailable.append((_cid, bad))
             quant = tuple(quant_list)
             if k is None:
                 k = compute_k_factors(reference.element_refs(cations),
@@ -468,7 +475,7 @@ class Pipeline:
                 f"matrix-corrected composition (opt-in, {len(quant)} clusters); "
                 "detector/geometry parameters are declared assumptions, not metadata — "
                 "semi-quantitative, not standards-validated."))
-            unconverged_ids = {cid for cid, _ in unconverged}
+            unconverged_ids = {cid for cid, _ in unconverged} | {cid for cid, _ in sec_unavailable}
             if unconverged:
                 # Explicit signal: the self-consistent loop did not converge for some clusters.
                 # The composition is still returned (as exploratory only), never as a reportable
@@ -478,6 +485,16 @@ class Pipeline:
                     f"matrix correction did not converge for {len(unconverged)} cluster(s) "
                     f"(max residual wt% {max((d for _, d in unconverged if d is not None), default=float('nan')):.3g}); "
                     "their corrected composition is exploratory only — raise iterations or widen tol."))
+            if sec_unavailable:
+                # Secondary fluorescence was requested but could not be computed for some clusters;
+                # the correction was not applied there. Those clusters are exploratory only (never a
+                # reportable corrected estimate), exactly as for non-convergence.
+                lines = sorted({s for _, bad in sec_unavailable for s in bad})
+                diagnostics.append(Diagnostic(
+                    "warning", "secondary_fluorescence_unavailable",
+                    f"secondary-fluorescence enhancement could not be computed for "
+                    f"{len(sec_unavailable)} cluster(s) (line(s): {', '.join(lines) or 'n/a'}); the "
+                    "correction was not applied and their corrected composition is exploratory only."))
         else:
             unconverged_ids = set()
             k = compute_k_factors(reference.element_refs(cations),
