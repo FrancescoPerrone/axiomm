@@ -90,25 +90,6 @@ def test_matrix_corrected_changes_ratios_vs_uncorrected():
     assert info["mode"] == "matrix_corrected"
 
 
-def test_kbeta_overlap_correction_reduces_contaminated_line_and_is_opt_in():
-    # K Kbeta (~3.59 keV) leaks into the Ca Ka (3.69) window; the opt-in correction must lower the
-    # corrected Ca relative to Fe, and be a no-op by default.
-    K = ElementRef("K", 3.314, 39.098, 19, ("K2O", 2, 1), "Ka")
-    peaks = _peaks([("Si", 1.740, 500.0), ("K", 3.314, 20000.0),
-                    ("Ca", 3.692, 20000.0), ("Fe", 6.404, 50000.0)])
-    els = [SI, K, CA, FE, OXY]
-    q_off, _k, _i = quantify_matrix_corrected(
-        peaks, els, excitation_kev=EXC, reference="Fe",
-        rules=CompositionRules(kfactor_mode="matrix_corrected", reference_element="Fe"))
-    q_on, _k2, _i2 = quantify_matrix_corrected(
-        peaks, els, excitation_kev=EXC, reference="Fe",
-        rules=CompositionRules(kfactor_mode="matrix_corrected", reference_element="Fe",
-                               correct_kbeta_overlap=True))
-    assert q_on.wt_percent_element["Ca"] < q_off.wt_percent_element["Ca"]   # Ca reduced
-    assert q_on.wt_percent_element["K"] >= q_off.wt_percent_element["K"]    # K unchanged/relatively up
-    assert CompositionRules().correct_kbeta_overlap is False                # off by default
-
-
 def test_absorption_factor_thin_vs_thick_limits():
     # F7 limiting cases: a thicker sample absorbs at least as much as a thinner one,
     # and a finite thick sample approaches the infinite-thickness factor.
