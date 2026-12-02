@@ -76,3 +76,26 @@ def test_local_fit_registered_and_provenance_backend():
     y, _e, gain = _two_line_spectrum()
     res = LocalFitMeasurer().measure(y, _Ax(y.size, gain, 0.0), {"Fe": 6.404})
     assert res.provenance.backend == "local_fit"
+
+
+def test_local_fit_captured_fraction_is_constant_across_energies():
+    """The net integrates the fitted Gaussian over the SAME +/-k*sigma(E) window for every line,
+    so the captured fraction (net / true area) equals erf(k/sqrt2) regardless of energy — which is
+    exactly why cation ratios of lines at different energies are unbiased."""
+    a_si, a_fe = 4000.0, 120000.0
+    y, _e, gain = _two_line_spectrum(a_si=a_si, a_fe=a_fe)
+    cfg = LocalFitConfig()
+    nets = {m.label: m.net for m in LocalFitMeasurer(cfg).measure(
+        y, _Ax(y.size, gain, 0.0), {"Si": 1.740, "Fe": 6.404}).measurements}
+    frac_si, frac_fe = nets["Si"] / a_si, nets["Fe"] / a_fe
+    expected = math.erf(cfg.window_sigma / math.sqrt(2.0))        # ~0.9876 for window_sigma=2.5
+    assert abs(frac_si - expected) < 0.06 and abs(frac_fe - expected) < 0.03
+    assert abs(frac_si - frac_fe) / frac_fe < 0.06               # constant across energies
+
+
+def test_detect_line_overlaps_is_public_and_groups_unresolved_lines():
+    """Standalone callers can reproduce the pipeline's eligibility via the public helper."""
+    from axiomm.analysis.quant import detect_line_overlaps
+    groups = detect_line_overlaps({"Ti": 4.510, "Ba": 4.466, "Fe": 6.404}, resolution_kev=0.10)
+    assert any(set(g) == {"Ti", "Ba"} for g in groups)          # Ti/Ba flagged together
+    assert not any("Fe" in g for g in groups)                   # Fe is resolved

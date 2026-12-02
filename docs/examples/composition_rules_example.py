@@ -18,7 +18,7 @@ import numpy as np
 
 from axiomm import Pipeline
 from axiomm.analysis.peaks import LocalFitMeasurer
-from axiomm.analysis.quant import CompositionRules, quantify_matrix_corrected
+from axiomm.analysis.quant import CompositionRules, detect_line_overlaps, quantify_matrix_corrected
 from axiomm.analysis.reference import get_reference
 from axiomm.analysis.peaks.models import PeakMeasurementSet
 from axiomm.analysis.mineralogy.reference import ElementRef
@@ -81,23 +81,28 @@ def main():
     print("extraction mode:", rules.peak_extraction, "(", rules.source_map["peak_extraction"], ")")
     print("resolution_fano:", rules.resolution_fano, "(", rules.source_map["resolution_fano"], ")")
 
-    # 2) run through the PUBLIC pipeline
+    # 2) run through the PUBLIC pipeline with the exact candidate restriction used in benchmarking
+    #    (exclude an interfering element the specimen does not contain) + the chosen extraction/geometry
     result = Pipeline(beam_energy_kev=EXC, reference=ref, reference_element="Ca",
-                      groups=2, components=4, seed=0, composition_rules=rules).run(_synthetic_map())
+                      groups=2, components=4, seed=0, exclude_elements={"Ba"},
+                      composition_rules=rules).run(_synthetic_map())
 
     gp = result.config["composition_geometry_provenance"]
     print("\nprovenance in result.config (value / unit / source):")
     for k in ("peak_extraction", "resolution_fano", "takeoff_deg", "detector_air_mm"):
         print(f"  {k:18s} {gp[k]['value']!s:9s} {gp[k]['unit']:12s} {gp[k]['source']}")
+    print("  candidate restriction (exclude_elements):", result.config.get("exclude_elements"))
 
-    # 3) save/load: mode + resolution + units + sources survive
+    # 3) save/load AND report round-trip: mode + resolution + units + sources survive both
     out = Path(tempfile.mkdtemp()) / "demo_out"
     result.save(out)
     gp2 = load_result(out).config["composition_geometry_provenance"]
     assert gp2["peak_extraction"]["value"] == "local_fit"
     assert gp2["resolution_fano"]["unit"] == "dimensionless" and gp2["resolution_fano"]["source"] == "metadata"
     assert gp2["takeoff_deg"]["unit"] == "deg"
-    print("\nsave/load round-trip: mode + resolution + units + sources preserved OK")
+    report_path = result.write_report(out.parent / "demo_report.html", overwrite=True)
+    assert Path(report_path).stat().st_size > 0
+    print("\nsave/load + report round-trip: mode + resolution + units + sources preserved OK")
 
     # 4) standalone single spectrum (no map) via the public quant functions
     spectrum = _synthetic_map(ny=1, nx=1).data[0, 0]
@@ -113,6 +118,16 @@ def main():
     print("\nstandalone corrected wt% (single spectrum):",
           {k: round(v, 2) for k, v in sorted(dict(q.wt_percent_element).items())},
           "| converged:", info["converged"])
+
+    # 5) standalone callers reproduce the pipeline's ELIGIBILITY/OVERLAP handling with the public
+    #    detect_line_overlaps: lines closer than the detector resolution are flagged and dropped
+    #    together (never silently quantified), exactly as Pipeline._filter_cations does.
+    candidate = {"Ti": 4.510, "Ba": 4.466, "Fe": 6.404}   # Ti Ka / Ba La overlap below resolution
+    groups = detect_line_overlaps(candidate, resolution_kev=0.10)
+    unresolved = {s for g in groups for s in g}
+    eligible = [s for s in candidate if s not in unresolved]
+    print("\nstandalone eligibility via detect_line_overlaps: overlap groups", groups,
+          "-> eligible", eligible, "(Ti/Ba dropped together, as the pipeline does)")
 
 
 if __name__ == "__main__":

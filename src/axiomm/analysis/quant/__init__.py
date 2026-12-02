@@ -25,6 +25,7 @@ from axiomm.analysis.quant.matrix_correction import (
     quantify_matrix_corrected,
 )
 from axiomm.analysis.quant.models import KFactorSet, QuantResult
+from axiomm.analysis.quant.overlaps import detect_line_overlaps
 from axiomm.analysis.quant.reliability import (
     ReliabilityConfig,
     ReliabilityReport,
@@ -41,6 +42,7 @@ __all__ = [
     "assess_cluster_reliability",
     "assess_reliability",
     "compute_k_factors",
+    "detect_line_overlaps",
     "quantify_matrix_corrected",
     "effective_k_factors",
     "CompositionRules",
