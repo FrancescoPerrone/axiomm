@@ -206,6 +206,15 @@ A verified, end-to-end runnable version of these snippets is in
 - **The instrument parameters above are declared assumptions, not read from the
   file.** The correction is only as good as they are; supply your beamline's real
   geometry, window and air path.
+- **Secondary (inter-element) fluorescence** — opt-in, `secondary_fluorescence=True`.
+  A higher-energy line above a lower element's absorption edge enhances it (e.g. Fe Kα
+  enhances Ca and Ti); neither the production k-factor nor the primary-absorption term
+  models this, so both over-estimate the enhanced elements. When enabled, the per-line
+  enhancement is computed by the **fisx** fundamental-parameters engine (PyMca's engine;
+  credited in the result provenance) for the current matrix/geometry/excitation and folded
+  into the effective k-factors. On GSD-1G it moves the mean cation-ratio error from ~9.2 %
+  to ~7.4 %, matching a PyMca FP run with secondary fluorescence enabled. Requires the
+  `secondary` extra (`pip install "axiomm[secondary]"`); off by default.
 - **Extraction.** The corrected path uses a constrained **local-fit** extractor by
   default (`peak_extraction="local_fit"`): a fixed-centre, fixed-σ(E) Gaussian on a
   local linear background. A fixed integration window captures an energy-dependent

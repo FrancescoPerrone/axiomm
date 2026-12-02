@@ -94,6 +94,13 @@ class CompositionRules:
     resolution_noise_kev: float = 0.05              # detector sigma(E)=sqrt(noise^2 + fano*eps*E)
     resolution_fano: float = 0.114
     peak_fit_window_sigma: float = 2.5              # local-fit half-window in units of sigma(E)
+    # opt-in secondary (inter-element) fluorescence correction. A higher-energy line above a lower
+    # element's absorption edge enhances it (e.g. Fe Ka enhances Ca and Ti); neither the production
+    # k-factor nor the primary-absorption term models this, so both over-estimate the enhanced
+    # elements. When True, the per-line enhancement factor (total/primary) is computed by the fisx
+    # fundamental-parameters engine (PyMca's engine; credited in provenance) for the current matrix +
+    # geometry + excitation, and folded into the effective k-factors. Default off (extra dependency).
+    secondary_fluorescence: bool = False
     # per-setting origin for the geometry fields: {field: "user"|"metadata"|"assumption"}.
     # None => every geometry field is an assumption (the honest default). Built by resolve().
     sources: dict | None = None
@@ -212,6 +219,61 @@ def _absorption_factor(xl, e_emit, e_exc, mass_by_z, rules: CompositionRules) ->
     return (1.0 - math.exp(-chi * rt)) / chi
 
 
+_FISX_ELEMENTS = None
+
+
+def _fisx_elements():
+    """The fisx fundamental-parameters element library (PyMca's engine), initialised once."""
+    global _FISX_ELEMENTS
+    if _FISX_ELEMENTS is None:
+        try:
+            from fisx import DataDir, Elements
+        except ImportError as exc:  # pragma: no cover - import guarded by the opt-in flag
+            raise AnalysisDependencyError(
+                "fisx is required for secondary_fluorescence (it is PyMca's fundamental-parameters "
+                "engine); install it (e.g. `pip install fisx`).") from exc
+        el = Elements(DataDir.FISX_DATA_DIR)
+        el.initializeAsPyMca()
+        _FISX_ELEMENTS = el
+    return _FISX_ELEMENTS
+
+
+def _secondary_enhancement(mass_fractions_by_z, excitation_kev, rules, k_elems, xl):
+    """Per-line secondary-fluorescence enhancement (total/primary rate) via fisx, for the given
+    matrix + geometry + excitation. Returns ``{symbol: factor >= 1.0}``. fisx is credited by the
+    caller in provenance. Density/thickness cancel in the ratio (thick sample)."""
+    from fisx import Material, XRF
+    el = _fisx_elements()
+    comp = {}
+    for z, frac in mass_fractions_by_z.items():
+        if frac and frac > 0:
+            comp[xl.AtomicNumberToSymbol(int(z))] = float(frac)
+    tot = sum(comp.values())
+    if tot <= 0:
+        return {e.symbol: 1.0 for e in k_elems}
+    comp = {s: f / tot for s, f in comp.items()}
+    name = "AXIOMM_SEC_MATRIX"
+    mat = Material(name, 2.8, 1.0)
+    mat.setComposition(comp)
+    el.addMaterial(mat, errorOnReplace=0)
+    xrf = XRF()
+    xrf.setBeam(float(excitation_kev))
+    xrf.setGeometry(float(rules.incidence_deg), float(rules.takeoff_deg))
+    xrf.setSample([[name, 2.8, 1.0]])
+    fl = xrf.getMultilayerFluorescence([f"{e.symbol} K" for e in k_elems], el,
+                                       secondary=2, useMassFractions=1)
+    out = {}
+    for e in k_elems:
+        try:
+            layer = fl[f"{e.symbol} K"][0]
+            rate = sum(layer[t]["rate"] for t in ("KL2", "KL3") if t in layer)
+            prim = sum(layer[t]["primary"] for t in ("KL2", "KL3") if t in layer)
+            out[e.symbol] = (rate / prim) if prim > 0 else 1.0
+        except Exception:                                    # pragma: no cover
+            out[e.symbol] = 1.0
+    return out
+
+
 def _mass_fractions_by_z(oxide_wt, elements, xl):
     """Element (incl. O) mass fractions {Z: frac} from oxide wt% and the element refs."""
     by_sym = {e.symbol: e for e in elements}
@@ -299,10 +361,22 @@ def quantify_matrix_corrected(peaks, elements, *, excitation_kev, reference,
     q = quantify(peaks, k, elements)
     history = []
     delta = float("inf")
+    secondary = bool(getattr(rules, "secondary_fluorescence", False))
+    enhancement = None
     for it in range(rules.iterations):
         mf = _mass_fractions_by_z(q.wt_percent_oxide, elements, xl)
         k = effective_k_factors(k_elems, excitation_kev=excitation_kev, reference=reference,
                                 mass_fractions_by_z=mf, rules=rules)
+        if secondary:
+            # fold the fisx-computed secondary enhancement into the k-factors: the measured line is
+            # (primary + secondary), so C_i proportional to I_i / (S_i * enh_i); relative to the
+            # reference, k_i_eff = k_i * enh_ref / enh_i.
+            enhancement = _secondary_enhancement(mf, excitation_kev, rules, k_elems, xl)
+            e_ref = enhancement.get(reference, 1.0) or 1.0
+            kf = {s: (v * e_ref / (enhancement.get(s, 1.0) or 1.0)) for s, v in k.k_factors.items()}
+            se = {s: v * enhancement.get(s, 1.0) for s, v in k.sensitivities.items()}
+            import dataclasses as _dc
+            k = _dc.replace(k, k_factors=kf, sensitivities=se)
         q_new = quantify(peaks, k, elements)
         prev = dict(q.wt_percent_element)
         cur = dict(q_new.wt_percent_element)
@@ -318,6 +392,11 @@ def quantify_matrix_corrected(peaks, elements, *, excitation_kev, reference,
             "termination": "tolerance" if delta <= rules.tol else "iteration_cap",
             "excluded_low_energy": excluded,
             "corrected_elements": [e.symbol for e in k_elems]}
+    if secondary:
+        import fisx as _fisx
+        info["secondary_fluorescence"] = {
+            "backend": f"fisx {getattr(_fisx, '__version__', '?')} (PyMca fundamental-parameters engine)",
+            "enhancement_factors": {s: round(float(v), 4) for s, v in (enhancement or {}).items()}}
     return q, k, info
 
 

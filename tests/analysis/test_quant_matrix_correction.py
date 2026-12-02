@@ -90,6 +90,28 @@ def test_matrix_corrected_changes_ratios_vs_uncorrected():
     assert info["mode"] == "matrix_corrected"
 
 
+def test_secondary_fluorescence_reduces_enhanced_element_and_credits_fisx():
+    # Fe Ka (6.40 keV) is above the Ca K-edge (4.04), so it secondarily enhances Ca; correcting for
+    # it must LOWER the derived Ca relative to Fe, record the fisx backend, and be off by default.
+    pytest.importorskip("fisx")
+    peaks = _peaks([("Si", 1.740, 2000.0), ("Ca", 3.692, 8000.0), ("Fe", 6.404, 60000.0)])
+    els = [SI, CA, FE, OXY]
+    q_off, _k, i_off = quantify_matrix_corrected(
+        peaks, els, excitation_kev=EXC, reference="Fe",
+        rules=CompositionRules(kfactor_mode="matrix_corrected", reference_element="Fe"))
+    q_on, _k2, i_on = quantify_matrix_corrected(
+        peaks, els, excitation_kev=EXC, reference="Fe",
+        rules=CompositionRules(kfactor_mode="matrix_corrected", reference_element="Fe",
+                               secondary_fluorescence=True))
+    ca_fe_off = q_off.wt_percent_element["Ca"] / q_off.wt_percent_element["Fe"]
+    ca_fe_on = q_on.wt_percent_element["Ca"] / q_on.wt_percent_element["Fe"]
+    assert ca_fe_on < ca_fe_off                                      # enhancement removed -> Ca down
+    assert i_on["secondary_fluorescence"]["enhancement_factors"]["Ca"] > 1.0
+    assert "fisx" in i_on["secondary_fluorescence"]["backend"]
+    assert "secondary_fluorescence" not in i_off                    # off by default
+    assert CompositionRules().secondary_fluorescence is False
+
+
 def test_absorption_factor_thin_vs_thick_limits():
     # F7 limiting cases: a thicker sample absorbs at least as much as a thinner one,
     # and a finite thick sample approaches the infinite-thickness factor.
