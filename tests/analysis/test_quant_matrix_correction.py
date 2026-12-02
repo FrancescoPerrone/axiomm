@@ -141,7 +141,23 @@ def test_secondary_fluorescence_empty_matrix_is_established_unity_not_failure():
                              secondary_fluorescence=True)
     factors, statuses = _secondary_enhancement({}, EXC, rules, [SI, CA, FE], _import_xraylib())
     assert factors == {"Si": 1.0, "Ca": 1.0, "Fe": 1.0}
-    assert set(statuses.values()) == {"computed"}
+    assert set(statuses.values()) == {"absent"}       # absent from the matrix, not a failure
+
+
+def test_secondary_fluorescence_absent_element_does_not_suppress_correction():
+    # An element present in k_elems but ABSENT from the current matrix estimate (zero concentration)
+    # carries no signal; its enhancement is an immaterial unity ("absent") and must NOT block the
+    # correction for the elements that ARE present (regression: it previously made it a no-op).
+    pytest.importorskip("fisx")
+    from axiomm.analysis.quant.matrix_correction import _import_xraylib, _secondary_enhancement
+    ti = ElementRef("Ti", 4.511, 47.867, 22, ("TiO2", 1, 2), "Ka")
+    rules = CompositionRules(kfactor_mode="matrix_corrected", reference_element="Fe",
+                             secondary_fluorescence=True)
+    mf = {14: 0.25, 20: 0.07, 26: 0.10, 8: 0.58}          # Si, Ca, Fe, O present; Ti (Z=22) absent
+    factors, statuses = _secondary_enhancement(mf, EXC, rules, [SI, CA, FE, ti], _import_xraylib())
+    assert statuses["Ti"] == "absent" and factors["Ti"] == 1.0
+    assert statuses["Si"] == "computed" and statuses["Ca"] == "computed"
+    assert "unavailable" not in statuses.values()         # absence is not a failure
 
 
 def test_secondary_fluorescence_convention_and_ordering_recorded():

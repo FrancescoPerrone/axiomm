@@ -464,7 +464,7 @@ class Pipeline:
                     # secondary fluorescence was requested but a per-line fisx calculation was
                     # unavailable; the correction was NOT applied (no silent unity) — record it.
                     bad = sorted(s for s, st in sec.get("enhancement_status", {}).items()
-                                 if st != "computed")
+                                 if st == "unavailable")
                     sec_unavailable.append((_cid, bad))
             quant = tuple(quant_list)
             if k is None:

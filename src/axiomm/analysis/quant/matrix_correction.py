@@ -317,11 +317,13 @@ def _secondary_enhancement(mass_fractions_by_z, excitation_kev, rules, k_elems, 
     for z, frac in mass_fractions_by_z.items():
         if frac and frac > 0:
             comp[xl.AtomicNumberToSymbol(int(z))] = float(frac)
-    tot = sum(comp.values())
-    if tot <= 0:
-        # No matrix to self-enhance from: a physically established unity, not a swallowed failure.
+    present = set(comp)
+    if not present:
+        # No matrix species at all: every element is absent, so every enhancement is a genuine
+        # unity (nothing to self-enhance) — "absent", not a swallowed failure.
         return ({e.symbol: 1.0 for e in k_elems},
-                {e.symbol: "computed" for e in k_elems})
+                {e.symbol: "absent" for e in k_elems})
+    tot = sum(comp.values())
     comp = {s: f / tot for s, f in comp.items()}
     name = "AXIOMM_SEC_MATRIX"
     mat = Material(name, _SECONDARY_REF_DENSITY, 1.0)
@@ -333,14 +335,23 @@ def _secondary_enhancement(mass_fractions_by_z, excitation_kev, rules, k_elems, 
     xrf.setSample([[name, _SECONDARY_REF_DENSITY, 1.0]])
     # NB: no setDetector — the enhancement is a ratio of production contributions and must stay
     # free of detector efficiency (which the separate detector correction already applies).
-    try:
-        fl = xrf.getMultilayerFluorescence([f"{e.symbol} K" for e in k_elems], el,
-                                           secondary=_SECONDARY_FISX_ORDER, useMassFractions=1)
-    except Exception as exc:                                  # pragma: no cover - backend failure
-        raise AnalysisDependencyError(
-            f"fisx secondary-fluorescence calculation failed: {exc}") from exc
+    # Only elements PRESENT in the matrix are requested from fisx; an element absent from the
+    # current matrix estimate carries ~zero concentration and signal, so its enhancement is an
+    # immaterial, physically established unity ("absent") — it must NOT suppress the correction.
+    present_elems = [e for e in k_elems if e.symbol in present]
+    fl = {}
+    if present_elems:
+        try:
+            fl = xrf.getMultilayerFluorescence([f"{e.symbol} K" for e in present_elems], el,
+                                               secondary=_SECONDARY_FISX_ORDER, useMassFractions=1)
+        except Exception as exc:                              # pragma: no cover - backend failure
+            raise AnalysisDependencyError(
+                f"fisx secondary-fluorescence calculation failed: {exc}") from exc
     factors, statuses = {}, {}
     for e in k_elems:
+        if e.symbol not in present:
+            factors[e.symbol], statuses[e.symbol] = 1.0, "absent"   # immaterial, established unity
+            continue
         entry = fl.get(f"{e.symbol} K")
         # fisx keys the result by line, then by LAYER INDEX (a dict {0: {...}} for a single layer,
         # or a list); index 0 is our one sample layer.
@@ -350,7 +361,7 @@ def _secondary_enhancement(mass_fractions_by_z, excitation_kev, rules, k_elems, 
             layer = None
         trans = [t for t in _SECONDARY_KA_TRANSITIONS if layer and t in layer]
         if not trans:
-            factors[e.symbol], statuses[e.symbol] = None, "unavailable"
+            factors[e.symbol], statuses[e.symbol] = None, "unavailable"   # present but failed
             continue
         prim = sum(float(layer[t].get("primary") or 0.0) for t in trans)
         total = sum(sum(float(layer[t].get(c) or 0.0) for c in _SECONDARY_CONTRIBUTIONS)
@@ -468,7 +479,9 @@ def quantify_matrix_corrected(peaks, elements, *, excitation_kev, reference,
             # C_i proportional to I_i / (S_i * enh_i), i.e. k_i_eff = k_i * enh_ref / enh_i.
             sec_factors, sec_statuses = _secondary_enhancement(mf, excitation_kev, rules, k_elems, xl)
             sec_meta = _secondary_meta()
-            incomplete = sorted(s for s, st in sec_statuses.items() if st != "computed")
+            # only a PRESENT element that failed ("unavailable") blocks the correction; an element
+            # absent from the matrix ("absent") is an immaterial, established unity.
+            incomplete = sorted(s for s, st in sec_statuses.items() if st == "unavailable")
             if incomplete:
                 # A per-line calculation was unavailable: do NOT substitute a silent unity. Leave the
                 # correction UNAPPLIED, record the failure, and let the caller propagate it into the
