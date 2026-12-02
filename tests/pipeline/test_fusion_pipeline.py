@@ -243,6 +243,25 @@ def test_geometry_provenance_round_trips_through_save_load(tmp_path):
     assert gp2["takeoff_deg"]["unit"] == "deg" and gp2["peak_extraction"]["value"] == "local_fit"
 
 
+def test_downgrade_unconverged_reliability_handles_cluster_zero_and_mixed():
+    """Cluster id 0 is a valid id (the old `int(cid or -1)` mapped it to -1): a non-converged,
+    otherwise-reportable cluster 0 must be downgraded; a converged reportable cluster must keep
+    its status (mixed case)."""
+    from axiomm.pipeline.core import _downgrade_unconverged_reliability
+    from axiomm.analysis.quant.reliability import ReliabilityReport
+    rels = [
+        ReliabilityReport(cluster_status="reportable_estimate", element_status={}, reasons=(), cluster_id=0),
+        ReliabilityReport(cluster_status="reportable_estimate", element_status={}, reasons=(), cluster_id=1),
+        ReliabilityReport(cluster_status="exploratory_only", element_status={}, reasons=(), cluster_id=2),
+    ]
+    out = _downgrade_unconverged_reliability(rels, unconverged_ids={0})   # only cluster 0 failed
+    by_id = {r.cluster_id: r for r in out}
+    assert by_id[0].cluster_status == "exploratory_only"                  # cluster 0 downgraded (not -1)
+    assert "matrix correction did not converge" in by_id[0].reasons
+    assert by_id[1].cluster_status == "reportable_estimate"              # converged cluster kept
+    assert by_id[2].cluster_status == "exploratory_only"                # untouched
+
+
 def test_non_convergence_blocks_confident_assignment_and_round_trips(tmp_path):
     """With otherwise-strong evidence, a non-converged correction must NOT yield a reportable
     corrected estimate or a confident mineral assignment: the cluster is downgraded to

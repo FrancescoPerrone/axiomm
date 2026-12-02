@@ -67,6 +67,25 @@ def _refine_observation(obs, eligibility):
     return out
 
 
+def _downgrade_unconverged_reliability(reliability, unconverged_ids):
+    """Downgrade a non-converged corrected cluster from ``reportable_estimate`` to
+    ``exploratory_only`` so matching cannot make a confident assignment from it. Converged
+    clusters keep their status. Cluster id 0 is handled by an explicit None check, never by
+    truthiness (``0`` is a valid id)."""
+    import dataclasses as _dc
+    ids = set(unconverged_ids)
+    out = []
+    for r in reliability:
+        cid = r.cluster_id
+        if (cid is not None and int(cid) in ids and r.cluster_status == "reportable_estimate"):
+            out.append(_dc.replace(
+                r, cluster_status="exploratory_only",
+                reasons=tuple(r.reasons) + ("matrix correction did not converge",)))
+        else:
+            out.append(r)
+    return out
+
+
 class Pipeline:
     """Run the whole analysis with one call: ``Pipeline().run(source)``.
 
@@ -437,7 +456,8 @@ class Pipeline:
                     reference=cfg.reference_element, rules=rules)
                 quant_list.append(qc)
                 if not info.get("converged", True):
-                    unconverged.append((int(getattr(qc, "cluster_id", -1) or -1),
+                    _cid = getattr(qc, "cluster_id", None)        # explicit None check: cluster 0 is valid
+                    unconverged.append((int(_cid) if _cid is not None else -1,
                                         info.get("final_max_delta_wt%")))
             quant = tuple(quant_list)
             if k is None:
@@ -479,13 +499,7 @@ class Pipeline:
         # be a 'reportable_estimate' (so matching cannot make a confident assignment from it); it is
         # downgraded to 'exploratory_only', preserving the exploratory composition.
         if unconverged_ids:
-            import dataclasses as _dc
-            reliability = [
-                (_dc.replace(r, cluster_status="exploratory_only",
-                             reasons=tuple(r.reasons) + ("matrix correction did not converge",))
-                 if (int(r.cluster_id) in unconverged_ids and r.cluster_status == "reportable_estimate")
-                 else r)
-                for r in reliability]
+            reliability = _downgrade_unconverged_reliability(reliability, unconverged_ids)
 
         from axiomm.analysis.mineralogy.match import MatchConfig, match_clusters
         minerals = match_clusters(list(quant), reference, reliabilities=list(reliability),
