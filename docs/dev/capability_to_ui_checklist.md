@@ -1,0 +1,79 @@
+# Capability-to-UI checklist
+
+Each user-facing capability records its public API entry point, configuration fields, result/status
+fields, intended future UI representation, and a concrete verification criterion. UI work is a
+**separate milestone** — this file only records what the UI must eventually expose. The API
+capability is implemented and tested in the package now.
+
+Status legend: **API** = implemented + tested in the package; **UI** = deferred to the UI milestone.
+
+---
+
+## 1. Peak evidence grading (detection / uncertainty)
+- **API entry point:** `axiomm.analysis.peaks.LocalFitMeasurer` (produces graded
+  `PeakMeasurement`s); grade helper internal.
+- **Config fields:** `LocalFitConfig.detection_z` (critical level in sigma; default 3.0; units:
+  multiples of the net's 1-sigma). Also `noise_kev`, `fano`, `eps_kev`, `window_sigma`.
+- **Result / status fields:** `PeakMeasurement.net_sigma` (1-sigma on net, keV·counts scale) and
+  `PeakMeasurement.detection` ∈ `DETECTION_STATUSES` = {detected, below_detection, measured_zero,
+  unavailable, unknown}. Provenance: `detection_z`, `detection_criterion`.
+- **Intended UI representation (deferred):** per-line chip/badge coloured by grade (detected /
+  below-detection / measured-zero / unavailable), with the net ± 1σ on hover; a per-cluster legend.
+  Below-detection shown as an upper-limit (≤) marker, never as a measured value or a zero.
+- **Verification criterion:** on a spectrum with a line that has no injected peak, that line's
+  `detection` is `below_detection`/`measured_zero` (never `detected`) and its raw `net` is
+  unchanged by the grade. (`tests/analysis/test_local_fit.py::test_local_fit_grades_evidence_and_reports_uncertainty`.)
+
+## 2. Weak-evidence screen before matrix reconstruction
+- **API entry point:** `axiomm.analysis.quant.quantify_matrix_corrected` (consumes the grade);
+  via `Pipeline(composition_rules=CompositionRules(kfactor_mode="matrix_corrected", ...))`.
+- **Config fields:** none to enable it (a validity check that always applies to graded input);
+  the critical level is `LocalFitConfig.detection_z` (capability 1).
+- **Result / status fields:** `info["excluded_not_detected"]` (per excluded line: symbol, net,
+  net_sigma, detection) and the per-cluster provenance `composition_correction.excluded_not_detected`.
+- **Intended UI representation (deferred):** an "excluded from matrix (not detected)" list in the
+  composition panel, distinct from the low-energy-guard exclusions, each with its net ± 1σ.
+- **Verification criterion:** a below-detection cation does not appear in `wt_percent_element` or
+  the matrix and is listed in `excluded_not_detected`; ungraded input is unchanged.
+  (`tests/analysis/test_quant_matrix_correction.py::test_below_detection_cation_is_excluded_from_matrix_not_quantified`,
+  `::test_ungraded_peaks_are_not_screened_backward_compatible`.)
+
+## 3. Declared matrix prior (known-but-unmeasured major constituents)
+- **API entry point:** `CompositionRules.matrix_prior` + `matrix_prior_source`, consumed by
+  `quantify_matrix_corrected` and the public `Pipeline`.
+- **Config fields:** `matrix_prior` ({oxide formula: wt%}, sum < 100), `matrix_prior_source`
+  (required provenance string; e.g. "EPMA" or a reference table).
+- **Result / status fields:** `info["matrix_prior"]` and provenance
+  `composition_correction.matrix_prior` = {declared, source, supplied_elements,
+  ignored_because_detected, ignored_unknown_oxide}; survives save/load.
+- **Intended UI representation (deferred):** a "declared matrix info" editor (oxide + wt% + source),
+  with supplied vs ignored entries shown; declared constituents visibly flagged as absorption-only
+  (not reported as measured composition).
+- **Verification criterion:** a declared oxide for an undetected element appears in
+  `supplied_elements` and changes the corrected ratios; a declared oxide for a detected element is
+  in `ignored_because_detected`; the config + provenance round-trip through save/load.
+  (`tests/analysis/test_quant_matrix_correction.py::test_matrix_prior_supplies_undetected_major_and_ignores_detected`,
+  `tests/pipeline/test_fusion_pipeline.py::test_matrix_prior_round_trips_through_pipeline_and_provenance`.)
+
+## 4. Count-space detector-resolution calibration
+- **API entry point:** `axiomm.analysis.peaks.calibrate_detector_resolution(spectrum, energy_axis,
+  line_energies, *, min_snr=8.0, ...)` → `ResolutionCalibration` (`.to_config()` → `LocalFitConfig`).
+- **Config fields:** `min_snr`, `window_sigma_guess`, `eps_kev` (inputs).
+- **Result / status fields:** `noise_kev`, `fano` with `noise_kev_sigma`/`fano_sigma`,
+  `n_lines_used`, `per_line` (label, energy, sigma_obs, snr, used), provenance (count-space basis,
+  reference composition NOT used).
+- **Intended UI representation (deferred):** a "calibrate resolution from this spectrum" action
+  showing observed vs modelled widths per line and the recovered noise/fano ± uncertainty, with a
+  one-click "use this resolution" that writes it into the extractor config.
+- **Verification criterion:** on a spectrum built with a known (noise, fano), the recovered model's
+  sigma(E) matches the injected model within tolerance using peak widths only; < 2 usable lines
+  raises. (`tests/analysis/test_local_fit.py::test_calibrate_detector_resolution_recovers_known_model_count_space`,
+  `::test_calibrate_detector_resolution_needs_two_lines`.)
+
+---
+
+## Remaining instrument-information requirements (not software)
+- **13-IDE incidence/takeoff geometry convention** and the actual **detector window/air/active-layer
+  values** are still declared *assumptions* (recorded via `CompositionRules.resolve(...)` provenance),
+  not acquisition metadata. They remain the open acquisition-record request; until supplied, the
+  corrected composition's absolute accuracy is conditional on them.
