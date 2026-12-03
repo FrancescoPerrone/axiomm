@@ -70,6 +70,26 @@ Status legend: **API** = implemented + tested in the package; **UI** = deferred 
   raises. (`tests/analysis/test_local_fit.py::test_calibrate_detector_resolution_recovers_known_model_count_space`,
   `::test_calibrate_detector_resolution_needs_two_lines`.)
 
+## 5. Evidence through the normal workflow (count basis, config, persistence, per-cluster failure)
+- **API entry point:** `Pipeline(composition_rules=CompositionRules(..., detection_z=…))`;
+  `calibrate_detector_resolution` for the resolution input.
+- **Config fields:** `CompositionRules.detection_z` (sigma; default 3.0; tracked in settings
+  provenance with units; round-trips through config save/load).
+- **Result / status fields:** the detection grade is computed on the RAW (counting-basis) cluster
+  means and transferred onto the normalized quant peaks; `composition_correction.line_evidence`
+  (net, net_sigma, detection per line) persists through save/load; a cluster whose reference is not
+  detected returns an explicit unavailable composition with a `composition_reference_unusable`
+  diagnostic (downgraded out of reportable) while other clusters are quantified.
+- **Intended UI representation (deferred):** a resolution-input control (default / calibrated from
+  this spectrum); a per-cluster state badge including "reference unavailable"; per-line evidence
+  surfaced from the persisted `line_evidence`.
+- **Verification criterion:** `detection_z` round-trips and a stricter level excludes ≥ as many
+  lines; a map with one Ca-free cluster yields an unavailable result for it and quantifies the rest
+  without raising; `line_evidence` (incl. net_sigma for detected lines) survives save/load.
+  (`tests/pipeline/test_fusion_pipeline.py::test_detection_z_flows_from_rules_through_pipeline`,
+  `::test_undetected_reference_in_one_cluster_does_not_crash_the_map`,
+  `::test_matrix_prior_round_trips_through_pipeline_and_provenance`.)
+
 ---
 
 ## Remaining instrument-information requirements (not software)
