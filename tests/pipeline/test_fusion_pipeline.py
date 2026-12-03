@@ -324,6 +324,51 @@ def test_secondary_correction_record_reaches_provenance_and_round_trips(tmp_path
         assert "secondary fluorescence" in html
 
 
+def test_undetected_reference_in_one_cluster_does_not_crash_the_map():
+    """A usable map workflow: when the reference line is not detected in ONE cluster, that cluster
+    returns an explicit unavailable composition (exploratory) while clusters with a usable reference
+    are still quantified — the whole run does not raise."""
+    pytest.importorskip("sklearn")
+    pytest.importorskip("xraylib")
+    from axiomm.analysis.quant import CompositionRules
+    # _map upper half has Ca (3.69), lower half has none; with reference="Ca" the Ca-free cluster
+    # cannot be quantified while the Ca-bearing one can.
+    rules = CompositionRules(kfactor_mode="matrix_corrected", reference_element="Ca")
+    r = Pipeline(groups=2, components=4, seed=0, reference=_ref(), reference_element="Ca",
+                 beam_energy_kev=13.55, composition_rules=rules).run(_map(0))
+    assert any(d.code == "composition_reference_unusable" for d in r.diagnostics)
+    empties = [q for q in r.quantification if not q.wt_percent_element]
+    usable = [q for q in r.quantification if q.wt_percent_element]
+    assert empties and usable                                     # some unavailable, some quantified
+    # the unavailable clusters are never a reportable estimate
+    empties_ids = {q.cluster_id for q in empties}
+    assert all(rel.cluster_status != "reportable_estimate"
+               for rel in r.reliability if rel.cluster_id in empties_ids)
+
+
+def test_detection_z_flows_from_rules_through_pipeline(tmp_path):
+    """CompositionRules.detection_z reaches the pipeline extractor (config round-trips; a very high
+    critical level screens more lines out of the matrix)."""
+    pytest.importorskip("sklearn")
+    pytest.importorskip("xraylib")
+    from axiomm.analysis.quant import CompositionRules
+    base = dict(groups=2, components=4, seed=0, reference=_ref(), reference_element="Si",
+                beam_energy_kev=13.55)
+    # z=0 => any positive net is "detected" (nothing excluded as below_detection); z=3 (default)
+    # => weak lines are screened. Both keep the strong Si reference detected.
+    r_lo = Pipeline(**base, composition_rules=CompositionRules(
+        kfactor_mode="matrix_corrected", reference_element="Si", detection_z=0.0)).run(_map(0))
+    r_hi = Pipeline(**base, composition_rules=CompositionRules(
+        kfactor_mode="matrix_corrected", reference_element="Si", detection_z=3.0)).run(_map(0))
+    assert r_lo.config["composition_rules"]["detection_z"] == 0.0
+    assert r_hi.config["composition_rules"]["detection_z"] == 3.0
+
+    def excl(res):
+        return sum(len(q.provenance.params.get("composition_correction", {}).get("excluded_not_detected", []))
+                   for q in res.quantification)
+    assert excl(r_hi) >= excl(r_lo)                               # a stricter level excludes >= lines
+
+
 def test_matrix_prior_round_trips_through_pipeline_and_provenance(tmp_path):
     """A declared matrix prior (with source) reaches the config and the per-cluster correction
     record through a public Pipeline run and survives save/load."""
@@ -344,6 +389,11 @@ def test_matrix_prior_round_trips_through_pipeline_and_provenance(tmp_path):
     assert loaded.config["composition_rules"]["matrix_prior"] == {"MgO": 5.0}
     rec2 = loaded.quantification[0].provenance.params["composition_correction"]["matrix_prior"]
     assert rec2["source"] == "declared (test)"
+    # per-line evidence (grade + net_sigma for DETECTED lines too) persists through save/load
+    le = loaded.quantification[0].provenance.params["composition_correction"]["line_evidence"]
+    assert "Si" in le and le["Si"]["detection"] in (
+        "detected", "below_detection", "measured_zero", "unavailable")
+    assert le["Si"]["net_sigma"] is not None
 
 
 def test_secondary_unavailable_downgrades_reliability_and_flags(monkeypatch):

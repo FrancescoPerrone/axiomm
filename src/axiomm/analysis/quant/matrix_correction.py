@@ -46,7 +46,8 @@ _GEOMETRY_FIELDS = (
 )
 # detector-resolution model + extraction mode are tracked the same way (the resolution model is a
 # calibration input the local-fit extractor depends on; the mode selects the extractor).
-_RESOLUTION_FIELDS = ("resolution_noise_kev", "resolution_fano", "peak_fit_window_sigma")
+_RESOLUTION_FIELDS = ("resolution_noise_kev", "resolution_fano", "peak_fit_window_sigma",
+                      "detection_z")
 _MODE_FIELDS = ("peak_extraction",)
 _TRACKED_SETTINGS = _GEOMETRY_FIELDS + _RESOLUTION_FIELDS + _MODE_FIELDS
 #: unit (or kind) of every tracked setting, so the provenance carries units through save/load.
@@ -56,7 +57,7 @@ _SETTING_UNITS = {
     "detector_active_element": "element", "detector_active_mm": "mm",
     "sample_thickness_mg_cm2": "mg/cm^2", "resolution_noise_kev": "keV",
     "resolution_fano": "dimensionless", "peak_fit_window_sigma": "sigma_units",
-    "peak_extraction": "mode",
+    "detection_z": "sigma", "peak_extraction": "mode",
 }
 _SOURCE_LABELS = ("user", "metadata", "assumption")
 
@@ -94,6 +95,7 @@ class CompositionRules:
     resolution_noise_kev: float = 0.05              # detector sigma(E)=sqrt(noise^2 + fano*eps*E)
     resolution_fano: float = 0.114
     peak_fit_window_sigma: float = 2.5              # local-fit half-window in units of sigma(E)
+    detection_z: float = 3.0                        # Currie critical level (sigma) for the evidence grade
     # opt-in secondary (inter-element) fluorescence correction. A higher-energy line above a lower
     # element's absorption edge enhances it (e.g. Fe Ka enhances Ca and Ti); neither the production
     # k-factor nor the primary-absorption term models this, so both over-estimate the enhanced
@@ -138,6 +140,8 @@ class CompositionRules:
                 f"peak_extraction must be 'local_fit' or 'net_window'; got {self.peak_extraction!r}.")
         if float(self.peak_fit_window_sigma) <= 0:
             raise PayloadValidationError("peak_fit_window_sigma must be > 0.")
+        if float(self.detection_z) < 0:
+            raise PayloadValidationError("detection_z must be >= 0.")
         if self.matrix_prior is not None:
             if not isinstance(self.matrix_prior, dict) or not self.matrix_prior:
                 raise PayloadValidationError(
@@ -617,6 +621,11 @@ def quantify_matrix_corrected(peaks, elements, *, excitation_kev, reference,
             "excluded_not_detected": [x for x in excluded if x.get("detection")],
             "corrected_elements": [e.symbol for e in k_elems],
             "matrix_prior": prior_meta,
+            # per-line evidence for EVERY measured line (detected and not), so the full grade +
+            # uncertainty persist through the quant provenance, not only the exclusions.
+            "line_evidence": {s: {"net": net_by.get(s), "net_sigma": sigma_by.get(s),
+                                  "detection": grade.get(s, "unknown")}
+                              for s in grade if s != "O"},
             "correction_incomplete": correction_incomplete}
     if secondary:
         info["secondary_fluorescence"] = {
@@ -652,6 +661,7 @@ def _composition_correction_record(*, rules, k, info, secondary, sec_applied, se
         "iterations_run": info["iterations_run"],
         "corrected_elements": list(info["corrected_elements"]),
         "excluded_not_detected": list(info.get("excluded_not_detected", [])),
+        "line_evidence": dict(info.get("line_evidence", {})),
         "matrix_prior": info.get("matrix_prior"),
         "effective_sensitivities": {s: float(v) for s, v in dict(k.sensitivities).items()},
         "effective_k_factors": {s: float(v) for s, v in dict(k.k_factors).items()},

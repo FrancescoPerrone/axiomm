@@ -86,6 +86,46 @@ def _downgrade_unconverged_reliability(reliability, unconverged_ids):
     return out
 
 
+def _apply_count_basis_grades(norm_sets, raw_sets):
+    """Transfer the detection grade + net_sigma computed on the RAW (counting-basis) cluster means
+    onto the normalized-means quant peaks (matched by cluster id + line). The quantified ``net`` stays
+    the normalized one; only the significance evidence comes from the counts, where Poisson variance
+    actually equals the counts."""
+    raw_by_cid = {}
+    for rs in raw_sets:
+        raw_by_cid[rs.cluster_id] = {m.label: m for m in rs.measurements}
+    out = []
+    for ns in norm_sets:
+        rawmap = raw_by_cid.get(ns.cluster_id, {})
+        new_ms = []
+        for m in ns.measurements:
+            rg = rawmap.get(m.label)
+            if rg is not None:
+                new_ms.append(dataclasses.replace(m, detection=rg.detection, net_sigma=rg.net_sigma))
+            else:
+                new_ms.append(m)
+        out.append(dataclasses.replace(ns, measurements=tuple(new_ms)))
+    return tuple(out)
+
+
+def _unquantifiable_cluster(peakset, reference_element, reason):
+    """An explicit, usable result for a cluster that cannot be quantified (e.g. its reference line is
+    not detected): empty composition with the reason recorded, so a map workflow keeps the cluster
+    rather than crashing the whole run."""
+    from axiomm.analysis.models import AnalysisProvenance
+    from axiomm.analysis.quant.models import QuantResult
+    status = {m.label: ("not_measured" if m.detection in ("below_detection", "measured_zero")
+                        else "invalid") for m in peakset.measurements}
+    prov = AnalysisProvenance(tool="quant", backend="cliff_lorimer", params={
+        "composition_correction": {"requested_mode": "matrix_corrected", "applied_mode": "none",
+                                   "status": "reference_unusable", "reason": reason}})
+    return QuantResult(
+        net_intensities={m.label: m.net for m in peakset.measurements},
+        wt_percent_element={}, wt_percent_oxide={}, reference_element=reference_element,
+        observation_status=status, cluster_id=peakset.cluster_id, provenance=prov,
+        diagnostics=[Diagnostic("warning", "composition_reference_unusable", reason)])
+
+
 class Pipeline:
     """Run the whole analysis with one call: ``Pipeline().run(source)``.
 
@@ -440,8 +480,17 @@ class Pipeline:
             from axiomm.analysis.peaks.local_fit import LocalFitConfig, LocalFitMeasurer
             measurer = LocalFitMeasurer(LocalFitConfig(
                 noise_kev=rules.resolution_noise_kev, fano=rules.resolution_fano,
-                window_sigma=rules.peak_fit_window_sigma))
+                window_sigma=rules.peak_fit_window_sigma,
+                detection_z=getattr(rules, "detection_z", 3.0)))
         peaks = measure_peaks(means, signal_axis, reference, measurer=measurer)
+        # The evidence grade is a counting-statistics decision; the monitor-normalized cluster means
+        # no longer have per-channel variance equal to their counts. So when a raw payload is
+        # available, grade on the RAW cluster means and transfer the grade onto the (normalized)
+        # quant peaks — the quantified net stays normalized, only the significance comes from counts.
+        if corrected and measurer is not None and raw_payload is not None and clustering is not None:
+            raw_graded = measure_peaks(compute_cluster_means(clustering, raw_payload),
+                                       _signal_axis(raw_payload), reference, measurer=measurer)
+            peaks = _apply_count_basis_grades(peaks, raw_graded)
 
         quant_elements = self._quant_elements(reference, reference.element_refs(cations))
         if corrected:
@@ -449,14 +498,22 @@ class Pipeline:
             # path (else branch) is unchanged. Each cluster's peak set is quantified
             # with its own iteratively refined effective k-factors.
             from axiomm.analysis.quant import quantify_matrix_corrected
-            quant_list, k, unconverged, sec_unavailable = [], None, [], []
+            quant_list, k, unconverged, sec_unavailable, ref_unusable = [], None, [], [], []
             for ps in peaks:
-                qc, k, info = quantify_matrix_corrected(
-                    ps, quant_elements, excitation_kev=cfg.beam_energy_kev,
-                    reference=cfg.reference_element, rules=rules)
-                quant_list.append(qc)
-                _cid = getattr(qc, "cluster_id", None)            # explicit None check: cluster 0 is valid
+                _cid = getattr(ps, "cluster_id", None)            # explicit None check: cluster 0 is valid
                 _cid = int(_cid) if _cid is not None else -1
+                try:
+                    qc, k, info = quantify_matrix_corrected(
+                        ps, quant_elements, excitation_kev=cfg.beam_energy_kev,
+                        reference=cfg.reference_element, rules=rules)
+                except PayloadValidationError as exc:
+                    # This cluster cannot be quantified (e.g. its reference line is not detected here).
+                    # Return an explicit unavailable result for THIS cluster instead of failing the
+                    # whole map; a neighbouring cluster with a usable reference is unaffected.
+                    quant_list.append(_unquantifiable_cluster(ps, cfg.reference_element, str(exc)))
+                    ref_unusable.append((_cid, str(exc)))
+                    continue
+                quant_list.append(qc)
                 if not info.get("converged", True):
                     unconverged.append((_cid, info.get("final_max_delta_wt%")))
                 sec = info.get("secondary_fluorescence")
@@ -475,7 +532,14 @@ class Pipeline:
                 f"matrix-corrected composition (opt-in, {len(quant)} clusters); "
                 "detector/geometry parameters are declared assumptions, not metadata — "
                 "semi-quantitative, not standards-validated."))
-            unconverged_ids = {cid for cid, _ in unconverged} | {cid for cid, _ in sec_unavailable}
+            unconverged_ids = ({cid for cid, _ in unconverged} | {cid for cid, _ in sec_unavailable}
+                               | {cid for cid, _ in ref_unusable})
+            if ref_unusable:
+                diagnostics.append(Diagnostic(
+                    "warning", "composition_reference_unusable",
+                    f"the reference line was not usable for {len(ref_unusable)} cluster(s); those "
+                    "clusters return an explicit unavailable composition (exploratory only) and the "
+                    "rest of the map is unaffected."))
             if unconverged:
                 # Explicit signal: the self-consistent loop did not converge for some clusters.
                 # The composition is still returned (as exploratory only), never as a reportable
