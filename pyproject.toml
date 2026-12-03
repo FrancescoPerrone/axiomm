@@ -106,3 +106,4 @@ allowed-confusables = ["×", "–", "µ", "α", "β", "γ", "λ", "Å"]
 "tests/**" = ["E402", "B017", "B018", "RUF012", "RUF043"]
 # __all__ here is grouped by tool/topic on purpose, not alphabetical.
 "src/axiomm/io/converters/__init__.py" = ["RUF022"]
+"src/axiomm/analysis/quant/__init__.py" = ["RUF022"]

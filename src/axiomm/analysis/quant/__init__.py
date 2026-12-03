@@ -25,6 +25,11 @@ from axiomm.analysis.quant.matrix_correction import (
     quantify_matrix_corrected,
 )
 from axiomm.analysis.quant.models import KFactorSet, QuantResult
+from axiomm.analysis.quant.multienergy import (
+    AcquisitionObservation,
+    JointQuantResult,
+    quantify_joint,
+)
 from axiomm.analysis.quant.overlaps import detect_line_overlaps
 from axiomm.analysis.quant.reliability import (
     ReliabilityConfig,
@@ -35,6 +40,9 @@ from axiomm.analysis.quant.reliability import (
 )
 
 __all__ = [
+    "AcquisitionObservation",
+    "CompositionRules",
+    "JointQuantResult",
     "KFactorSet",
     "QuantResult",
     "ReliabilityConfig",
@@ -43,11 +51,11 @@ __all__ = [
     "assess_reliability",
     "compute_k_factors",
     "detect_line_overlaps",
-    "quantify_matrix_corrected",
     "effective_k_factors",
-    "CompositionRules",
     "quantify",
     "quantify_cluster_means",
+    "quantify_joint",
+    "quantify_matrix_corrected",
     "read_kfactors",
     "read_quant",
     "read_reliability",
