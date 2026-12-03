@@ -16,9 +16,10 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from axiomm.analysis.peaks.base import PeakMeasurer
+from axiomm.analysis.peaks.calibration import ResolutionCalibration, calibrate_detector_resolution
 from axiomm.analysis.peaks.energy import resolve_energy_axis
-from axiomm.analysis.peaks.models import PeakMeasurement, PeakMeasurementSet
 from axiomm.analysis.peaks.local_fit import LocalFitConfig, LocalFitMeasurer
+from axiomm.analysis.peaks.models import PeakMeasurement, PeakMeasurementSet
 from axiomm.analysis.peaks.net_intensity import NetIntensityMeasurer, PeakWindowConfig
 from axiomm.analysis.registry import Registry
 
@@ -85,6 +86,8 @@ __all__ = [
     "PeakMeasurementSet",
     "PeakMeasurer",
     "PeakWindowConfig",
+    "ResolutionCalibration",
+    "calibrate_detector_resolution",
     "get_peak_measurer",
     "measure_cluster_means",
     "measure_peaks",

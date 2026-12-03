@@ -141,3 +141,36 @@ def test_local_fit_grades_evidence_and_reports_uncertainty():
 def test_detection_z_must_be_nonnegative():
     with pytest.raises(PayloadValidationError, match="detection_z"):
         LocalFitConfig(detection_z=-1.0)
+
+
+def _multiline_spectrum(noise, fano, gain=0.01, nch=1000, seed=5):
+    """Strong lines across 1.7-8.6 keV with a KNOWN resolution sigma(E)=sqrt(noise^2+fano*eps*E)."""
+    e = gain * np.arange(nch)
+    y = 3.0 * np.ones(nch)
+    for cen, area in ((1.740, 60000), (3.690, 90000), (4.511, 80000), (6.404, 150000), (8.639, 70000)):
+        s = math.sqrt(noise ** 2 + fano * EPS * cen)
+        y = y + area * np.exp(-0.5 * ((e - cen) / s) ** 2) / (s * math.sqrt(2 * math.pi)) * gain
+    return np.random.default_rng(seed).poisson(y).astype(float), gain
+
+
+def test_calibrate_detector_resolution_recovers_known_model_count_space():
+    """The count-space calibration recovers the injected (noise, fano) from the observed peak
+    widths alone — no reference composition involved."""
+    from axiomm.analysis.peaks import calibrate_detector_resolution
+    y, gain = _multiline_spectrum(noise=0.045, fano=0.12)
+    lines = {"Si": 1.740, "Ca": 3.690, "Ti": 4.511, "Fe": 6.404, "Zn": 8.639}
+    cal = calibrate_detector_resolution(y, _Ax(y.size, gain, 0.0), lines, min_snr=8.0)
+    assert cal.n_lines_used >= 4
+    # the recovered widths put sigma(E) much closer to the TRUE model than to a too-narrow one
+    rec_sig = math.sqrt(cal.noise_kev ** 2 + cal.fano * cal.eps_kev * 6.404)
+    inj_sig = math.sqrt(0.045 ** 2 + 0.12 * EPS * 6.404)
+    assert abs(rec_sig - inj_sig) / inj_sig < 0.15
+    assert cal.provenance.backend == "resolution_calibration"
+    assert "reference composition NOT used" in cal.provenance.params["basis"]
+
+
+def test_calibrate_detector_resolution_needs_two_lines():
+    from axiomm.analysis.peaks import calibrate_detector_resolution
+    y, gain = _multiline_spectrum(noise=0.05, fano=0.114)
+    with pytest.raises(PayloadValidationError, match=">= 2 lines"):
+        calibrate_detector_resolution(y, _Ax(y.size, gain, 0.0), {"Fe": 6.404}, min_snr=8.0)
