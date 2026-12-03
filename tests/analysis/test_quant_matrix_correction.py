@@ -176,6 +176,49 @@ def test_ungraded_peaks_are_not_screened_backward_compatible():
     assert "Ti" not in q_g.wt_percent_element                     # graded below_detection Ti screened
 
 
+def test_matrix_prior_requires_source_and_valid_values():
+    # declared matrix information must carry a provenance source and be a sane wt% map
+    with pytest.raises(PayloadValidationError, match="matrix_prior_source"):
+        CompositionRules(kfactor_mode="matrix_corrected", matrix_prior={"Al2O3": 13.4})
+    with pytest.raises(PayloadValidationError, match="sum to < 100"):
+        CompositionRules(kfactor_mode="matrix_corrected", matrix_prior={"Al2O3": 60.0, "MgO": 50.0},
+                         matrix_prior_source="x")
+    with pytest.raises(PayloadValidationError, match="without matrix_prior"):
+        CompositionRules(kfactor_mode="matrix_corrected", matrix_prior_source="orphan")
+    # valid
+    r = CompositionRules(kfactor_mode="matrix_corrected", matrix_prior={"Al2O3": 13.4},
+                         matrix_prior_source="EPMA")
+    assert r.matrix_prior == {"Al2O3": 13.4} and r.matrix_prior_source == "EPMA"
+
+
+def test_matrix_prior_supplies_undetected_major_and_ignores_detected():
+    # Al is genuinely present but below_detection here; declaring it (with source) puts it in the
+    # absorption matrix and changes the corrected ratios, while a prior entry for a DETECTED element
+    # (Ca) is ignored (the measurement wins).
+    al = ElementRef("Al", 1.486, 26.982, 13, ("Al2O3", 2, 3), "Ka")
+    peaks = _graded_peaks([
+        ("Si", 1.740, 2000.0, 100.0, "detected"),
+        ("Ca", 3.692, 8000.0, 90.0, "detected"),
+        ("Fe", 6.404, 60000.0, 250.0, "detected"),
+        ("Al", 1.486, 30.0, 60.0, "below_detection")])
+    els = [SI, CA, FE, al, OXY]
+    base = dict(kfactor_mode="matrix_corrected", reference_element="Fe")
+    q0, _k0, _i0 = quantify_matrix_corrected(peaks, els, excitation_kev=EXC, reference="Fe",
+                                             rules=CompositionRules(**base))
+    q1, _k1, info1 = quantify_matrix_corrected(
+        peaks, els, excitation_kev=EXC, reference="Fe",
+        rules=CompositionRules(matrix_prior={"Al2O3": 14.0, "CaO": 5.0},
+                               matrix_prior_source="EPMA (declared)", **base))
+    mp = info1["matrix_prior"]
+    assert mp["supplied_elements"] == ["Al"]                      # Al supplied (undetected)
+    assert "CaO" in mp["ignored_because_detected"]                # Ca is detected -> declared value ignored
+    assert mp["source"] == "EPMA (declared)"
+    # the declared Al matrix changes the corrected Ca/Fe (absorption differs with Al2O3 present)
+    assert q0.wt_percent_element["Ca"] / q0.wt_percent_element["Fe"] != pytest.approx(
+        q1.wt_percent_element["Ca"] / q1.wt_percent_element["Fe"], rel=1e-6)
+    assert "Al" not in q1.wt_percent_element                      # prior informs absorption, not composition
+
+
 def test_undetected_reference_is_rejected():
     peaks = _graded_peaks([
         ("Si", 1.740, 2000.0, 100.0, "detected"),

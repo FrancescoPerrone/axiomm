@@ -324,6 +324,28 @@ def test_secondary_correction_record_reaches_provenance_and_round_trips(tmp_path
         assert "secondary fluorescence" in html
 
 
+def test_matrix_prior_round_trips_through_pipeline_and_provenance(tmp_path):
+    """A declared matrix prior (with source) reaches the config and the per-cluster correction
+    record through a public Pipeline run and survives save/load."""
+    pytest.importorskip("sklearn")
+    pytest.importorskip("xraylib")
+    from axiomm.analysis.quant import CompositionRules
+    from axiomm.pipeline import load_result
+    rules = CompositionRules(kfactor_mode="matrix_corrected", reference_element="Si",
+                             matrix_prior={"MgO": 5.0}, matrix_prior_source="declared (test)")
+    r = Pipeline(groups=2, components=4, seed=0, reference=_ref(), reference_element="Si",
+                 beam_energy_kev=13.55, composition_rules=rules).run(_map(0))
+    cr = r.config["composition_rules"]
+    assert cr["matrix_prior"] == {"MgO": 5.0} and cr["matrix_prior_source"] == "declared (test)"
+    rec = r.quantification[0].provenance.params["composition_correction"]
+    assert rec["matrix_prior"]["source"] == "declared (test)"
+    r.save(tmp_path / "out")
+    loaded = load_result(tmp_path / "out")
+    assert loaded.config["composition_rules"]["matrix_prior"] == {"MgO": 5.0}
+    rec2 = loaded.quantification[0].provenance.params["composition_correction"]["matrix_prior"]
+    assert rec2["source"] == "declared (test)"
+
+
 def test_secondary_unavailable_downgrades_reliability_and_flags(monkeypatch):
     """Item 3: when secondary fluorescence cannot be computed for a cluster, the correction is not
     applied (no silent unity), a distinct diagnostic is raised, and the cluster is downgraded so it

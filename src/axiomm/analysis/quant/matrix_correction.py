@@ -101,6 +101,17 @@ class CompositionRules:
     # fundamental-parameters engine (PyMca's engine; credited in provenance) for the current matrix +
     # geometry + excitation, and folded into the effective k-factors. Default off (extra dependency).
     secondary_fluorescence: bool = False
+    # Declared matrix information for independently-known but NOT-measured major constituents
+    # (e.g. Al2O3/Na2O/MgO whose lines are weak or outside the window). A mapping {oxide formula:
+    # wt%} that is placed in the absorption matrix at the stated wt%, with the measured (detected)
+    # composition scaled to fill the remainder. This is the explicit, provenance-carrying way to
+    # supply matrix information the spectrum cannot: it is NEVER a default and NEVER inserts
+    # specimen chemistry silently — matrix_prior_source (its origin, e.g. "EPMA" or a reference
+    # table) is required when it is set, and entries for an element that IS detected are ignored
+    # (the measurement wins). Declared constituents inform absorption only; they are not reported
+    # as measured composition.
+    matrix_prior: dict | None = None
+    matrix_prior_source: str | None = None
     # per-setting origin for the geometry fields: {field: "user"|"metadata"|"assumption"}.
     # None => every geometry field is an assumption (the honest default). Built by resolve().
     sources: dict | None = None
@@ -127,6 +138,27 @@ class CompositionRules:
                 f"peak_extraction must be 'local_fit' or 'net_window'; got {self.peak_extraction!r}.")
         if float(self.peak_fit_window_sigma) <= 0:
             raise PayloadValidationError("peak_fit_window_sigma must be > 0.")
+        if self.matrix_prior is not None:
+            if not isinstance(self.matrix_prior, dict) or not self.matrix_prior:
+                raise PayloadValidationError(
+                    "matrix_prior must be a non-empty dict {oxide formula: wt%} or None.")
+            bad = {k: v for k, v in self.matrix_prior.items()
+                   if not (isinstance(v, (int, float)) and math.isfinite(float(v)) and float(v) >= 0)}
+            if bad:
+                raise PayloadValidationError(
+                    f"matrix_prior values must be finite wt% >= 0; got {bad}.")
+            if sum(float(v) for v in self.matrix_prior.values()) >= 100.0:
+                raise PayloadValidationError("matrix_prior wt% must sum to < 100.")
+            if not (self.matrix_prior_source and str(self.matrix_prior_source).strip()):
+                raise PayloadValidationError(
+                    "matrix_prior_source (its provenance, e.g. 'EPMA' or a reference table) is "
+                    "required when matrix_prior is set — declared matrix information is never "
+                    "inserted without a recorded origin.")
+            object.__setattr__(self, "matrix_prior", {str(k): float(v)
+                                                      for k, v in self.matrix_prior.items()})
+        elif self.matrix_prior_source is not None:
+            raise PayloadValidationError(
+                "matrix_prior_source was given without matrix_prior.")
         if self.sources is not None:
             if not isinstance(self.sources, dict):
                 raise PayloadValidationError("sources must be a dict {setting: origin} or None.")
@@ -373,6 +405,45 @@ def _secondary_enhancement(mass_fractions_by_z, excitation_kev, rules, k_elems, 
     return factors, statuses
 
 
+def _resolve_matrix_prior(rules, orig_elements, detected_syms):
+    """Validate the declared matrix prior against the element refs. Returns ``(prior_oxide, meta)``
+    where ``prior_oxide`` is ``{oxide: wt%}`` for UNDETECTED elements only (a detected element's own
+    measurement wins) whose oxide is a known form, and ``meta`` records provenance."""
+    if not getattr(rules, "matrix_prior", None):
+        return {}, None
+    oxide_to_sym = {e.oxide_form[0]: e.symbol for e in orig_elements if e.oxide_form}
+    used, ignored_detected, unknown = {}, [], []
+    for ox, wt in rules.matrix_prior.items():
+        sym = oxide_to_sym.get(ox)
+        if sym is None:
+            unknown.append(ox)
+        elif sym in detected_syms:
+            ignored_detected.append(ox)          # the measurement supersedes the declared value
+        else:
+            used[ox] = float(wt)
+    meta = {"declared": dict(rules.matrix_prior), "source": rules.matrix_prior_source,
+            "applied_oxides": dict(used), "supplied_elements": sorted(oxide_to_sym[o] for o in used),
+            "ignored_because_detected": sorted(ignored_detected),
+            "ignored_unknown_oxide": sorted(unknown)}
+    return used, meta
+
+
+def _blend_matrix_oxides(measured_oxide, prior_oxide):
+    """Place declared-prior oxides at their stated wt% and scale the measured (detected) oxides to
+    fill the remainder, so the absorption matrix carries independently-known unmeasured constituents."""
+    if not prior_oxide:
+        return dict(measured_oxide)
+    p = sum(float(v) for v in prior_oxide.values())
+    m = sum(float(v) for v in measured_oxide.values())
+    if m <= 0:
+        return dict(prior_oxide)
+    scale = max(100.0 - p, 0.0) / m
+    out = {k: float(v) * scale for k, v in measured_oxide.items()}
+    for k, v in prior_oxide.items():
+        out[k] = out.get(k, 0.0) + float(v)
+    return out
+
+
 def _mass_fractions_by_z(oxide_wt, elements, xl):
     """Element (incl. O) mass fractions {Z: frac} from oxide wt% and the element refs."""
     by_sym = {e.symbol: e for e in elements}
@@ -443,6 +514,7 @@ def quantify_matrix_corrected(peaks, elements, *, excitation_kev, reference,
     grade = {m.label: m.detection for m in peaks.measurements}
     sigma_by = {m.label: m.net_sigma for m in peaks.measurements}
     net_by = {m.label: m.net for m in peaks.measurements}
+    orig_elements = list(elements)   # full list incl. refs for declared-prior / screened elements
     _NONDETECTED = {"below_detection", "measured_zero", "unavailable"}
     # Low-energy guard: lines below min_corrected_line_kev, or whose effective
     # sensitivity is suppressed beyond max_correction_factor, are NOT reliably
@@ -473,6 +545,11 @@ def quantify_matrix_corrected(peaks, elements, *, excitation_kev, reference,
     k_elems = kept
     q_elems = [e for e in elements if e.symbol == "O" or e in kept]
     elements = q_elems
+    # Declared matrix information for genuinely-present-but-unmeasured constituents (undetected
+    # elements only; a detected element's own measurement wins). Blended into the absorption matrix
+    # each iteration — it informs absorption, it is not reported as measured composition.
+    detected_syms = {e.symbol for e in kept}
+    prior_oxide, prior_meta = _resolve_matrix_prior(rules, orig_elements, detected_syms)
     # iteration 0: frozen uncorrected composition as the starting matrix
     k = compute_k_factors(k_elems, excitation_kev=excitation_kev, reference=reference)
     q = quantify(peaks, k, elements)
@@ -489,7 +566,8 @@ def quantify_matrix_corrected(peaks, elements, *, excitation_kev, reference,
     sec_applied = False
     sec_status = "not_requested"
     for it in range(rules.iterations):
-        mf = _mass_fractions_by_z(q.wt_percent_oxide, elements, xl)
+        matrix_oxide = _blend_matrix_oxides(q.wt_percent_oxide, prior_oxide)
+        mf = _mass_fractions_by_z(matrix_oxide, orig_elements, xl)
         k = effective_k_factors(k_elems, excitation_kev=excitation_kev, reference=reference,
                                 mass_fractions_by_z=mf, rules=rules)
         if secondary:
@@ -538,6 +616,7 @@ def quantify_matrix_corrected(peaks, elements, *, excitation_kev, reference,
             "excluded_low_energy": [x for x in excluded if "min_corrected_line_kev" in x["reason"]],
             "excluded_not_detected": [x for x in excluded if x.get("detection")],
             "corrected_elements": [e.symbol for e in k_elems],
+            "matrix_prior": prior_meta,
             "correction_incomplete": correction_incomplete}
     if secondary:
         info["secondary_fluorescence"] = {
@@ -572,6 +651,8 @@ def _composition_correction_record(*, rules, k, info, secondary, sec_applied, se
         "final_max_delta_wt%": info["final_max_delta_wt%"],
         "iterations_run": info["iterations_run"],
         "corrected_elements": list(info["corrected_elements"]),
+        "excluded_not_detected": list(info.get("excluded_not_detected", [])),
+        "matrix_prior": info.get("matrix_prior"),
         "effective_sensitivities": {s: float(v) for s, v in dict(k.sensitivities).items()},
         "effective_k_factors": {s: float(v) for s, v in dict(k.k_factors).items()},
         "instrument_assumptions": rules.geometry_provenance(),
