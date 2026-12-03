@@ -433,6 +433,17 @@ def quantify_matrix_corrected(peaks, elements, *, excitation_kev, reference,
     if _import_xraylib() is None:  # pragma: no cover - import guards upstream
         raise AnalysisDependencyError("xraylib is required for matrix_corrected quantification.")
     xl = _import_xraylib()
+    # Evidence grades from the extractor (None if ungraded). A line graded below_detection /
+    # measured_zero / unavailable carries NO established chemistry, so it must not enter the
+    # self-consistent matrix reconstruction: a sub-significant positive fit (noise) would otherwise
+    # become a substantial false constituent that corrupts the OTHER corrected estimates before any
+    # downstream reliability decision. This screen applies automatically whenever evidence was graded
+    # (it is a validity check, not an opt-in switch); ungraded ("unknown") measurements — the frozen
+    # net-window extractor, hand-built sets — are left untouched, so that path is unchanged.
+    grade = {m.label: m.detection for m in peaks.measurements}
+    sigma_by = {m.label: m.net_sigma for m in peaks.measurements}
+    net_by = {m.label: m.net for m in peaks.measurements}
+    _NONDETECTED = {"below_detection", "measured_zero", "unavailable"}
     # Low-energy guard: lines below min_corrected_line_kev, or whose effective
     # sensitivity is suppressed beyond max_correction_factor, are NOT reliably
     # correctable (their tiny signal would be amplified into noise). Exclude them
@@ -442,15 +453,23 @@ def quantify_matrix_corrected(peaks, elements, *, excitation_kev, reference,
     for e in elements:
         if e.symbol == "O":
             continue
+        g = grade.get(e.symbol, "unknown")
         if e.line_energy_kev < rules.min_corrected_line_kev:
             excluded.append({"symbol": e.symbol, "line_kev": e.line_energy_kev,
                              "reason": f"line < min_corrected_line_kev ({rules.min_corrected_line_kev} keV)"})
+        elif g in _NONDETECTED:
+            excluded.append({"symbol": e.symbol, "line_kev": e.line_energy_kev,
+                             "reason": f"evidence {g} (not detected)", "detection": g,
+                             "net": net_by.get(e.symbol), "net_sigma": sigma_by.get(e.symbol)})
         else:
             kept.append(e)
     if reference not in {e.symbol for e in kept}:
+        g_ref = grade.get(reference, "unknown")
+        why = (f"evidence graded {g_ref!r} (not detected)" if g_ref in _NONDETECTED
+               else f"line < {rules.min_corrected_line_kev} keV")
         raise PayloadValidationError(
-            f"reference {reference!r} is excluded by the low-energy guard "
-            f"(line < {rules.min_corrected_line_kev} keV); choose a higher-energy reference.")
+            f"reference {reference!r} is not usable for the corrected composition ({why}); "
+            "choose a detected, higher-energy reference.")
     k_elems = kept
     q_elems = [e for e in elements if e.symbol == "O" or e in kept]
     elements = q_elems
@@ -516,7 +535,8 @@ def quantify_matrix_corrected(peaks, elements, *, excitation_kev, reference,
     info = {"mode": "matrix_corrected", "iterations_run": len(history), "history": history,
             "converged": converged, "final_max_delta_wt%": float(delta),
             "termination": "tolerance" if converged else "iteration_cap",
-            "excluded_low_energy": excluded,
+            "excluded_low_energy": [x for x in excluded if "min_corrected_line_kev" in x["reason"]],
+            "excluded_not_detected": [x for x in excluded if x.get("detection")],
             "corrected_elements": [e.symbol for e in k_elems],
             "correction_incomplete": correction_incomplete}
     if secondary:

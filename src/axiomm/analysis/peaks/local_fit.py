@@ -33,6 +33,15 @@ from axiomm.analysis.peaks.models import PeakMeasurement, PeakMeasurementSet
 _EPS_SI_KEV = 3.85e-3  # mean energy per electron-hole pair in Si (keV)
 
 
+def _grade(net: float, net_sigma: float, z: float) -> str:
+    """Grade one line's evidence from its net and 1-sigma uncertainty (Currie critical level)."""
+    if net <= 0.0:
+        return "measured_zero"
+    if net_sigma <= 0.0:                       # degenerate (no usable uncertainty) but positive net
+        return "detected"
+    return "detected" if net >= z * net_sigma else "below_detection"
+
+
 @dataclass(frozen=True)
 class LocalFitConfig:
     """Detector-resolution model and fit window for the constrained local fit.
@@ -46,6 +55,13 @@ class LocalFitConfig:
     fano: float = 0.114
     eps_kev: float = _EPS_SI_KEV
     window_sigma: float = 2.5
+    #: Currie critical level, in units of the net's 1-sigma uncertainty, above which a line is
+    #: graded ``detected``. A positive net below ``detection_z`` sigma is graded ``below_detection``
+    #: (an upper limit), never a measured positive. 3.0 is a conventional 3-sigma detection
+    #: criterion (one-sided alpha ~ 1.3e-3). This is a per-line criterion; when many lines are
+    #: screened together a larger value guards against multiplicity. The grade NEVER edits the
+    #: reported net — it only qualifies the evidence.
+    detection_z: float = 3.0
 
     def __post_init__(self) -> None:
         if self.noise_kev < 0:
@@ -56,6 +72,8 @@ class LocalFitConfig:
             raise PayloadValidationError(f"eps_kev must be > 0; got {self.eps_kev!r}.")
         if self.window_sigma <= 0:
             raise PayloadValidationError(f"window_sigma must be > 0; got {self.window_sigma!r}.")
+        if self.detection_z < 0:
+            raise PayloadValidationError(f"detection_z must be >= 0; got {self.detection_z!r}.")
 
     def sigma(self, e_kev: float) -> float:
         return math.sqrt(self.noise_kev ** 2 + self.fano * self.eps_kev * max(e_kev, 0.1))
@@ -91,7 +109,8 @@ class LocalFitMeasurer:
                     "info", "line_out_of_range",
                     f"line {label!r} at {center} keV is outside the axis span "
                     f"[{e_lo:.3f}, {e_hi:.3f}]."))
-                measurements.append(PeakMeasurement(label, center, 0.0, 0.0, 0.0, 0, False))
+                measurements.append(PeakMeasurement(label, center, 0.0, 0.0, 0.0, 0, False,
+                                                    net_sigma=None, detection="unavailable"))
                 continue
 
             sig = cfg.sigma(center)
@@ -105,7 +124,8 @@ class LocalFitMeasurer:
                     "info", "insufficient_channels",
                     f"line {label!r} at {center} keV has only {n_peak} channels in its fit window "
                     f"(< 4 needed); reported as unavailable, not measured-zero."))
-                measurements.append(PeakMeasurement(label, center, 0.0, 0.0, 0.0, n_peak, False))
+                measurements.append(PeakMeasurement(label, center, 0.0, 0.0, 0.0, n_peak, False,
+                                                    net_sigma=None, detection="unavailable"))
                 continue
 
             x = energy[mask]
@@ -121,18 +141,32 @@ class LocalFitMeasurer:
             # this captures a constant fraction erf(window_sigma/sqrt2) of the line for EVERY energy,
             # so cation ratios are unbiased, and the net stays <= the windowed gross (coherent).
             frac = math.erf(cfg.window_sigma / math.sqrt(2.0))
-            net = max(amp * sig * math.sqrt(2.0 * math.pi) * frac / bin_kev, 0.0)
+            scale = sig * math.sqrt(2.0 * math.pi) * frac / bin_kev
+            net_raw = amp * scale
+            net = max(net_raw, 0.0)
             gross = float(np.sum(y))
             net = min(net, gross)                      # guard coherence against noise edge cases
-            measurements.append(PeakMeasurement(label, center, net, gross, bg_at_center, n_peak, True))
+            # Counting-statistics uncertainty on the amplitude: Var(amp) = sum_i w_i^2 Var(y_i) for
+            # the (unweighted) linear estimator w = first row of pinv(design), with Poisson per-channel
+            # variance Var(y_i) ~ max(model_i, 1). net_sigma scales amp's sigma by the same factor.
+            pinv_row = np.linalg.pinv(design)[0]
+            model = design @ coef
+            amp_var = float(np.sum(pinv_row ** 2 * np.maximum(model, 1.0)))
+            net_sigma = max(math.sqrt(max(amp_var, 0.0)) * scale, 0.0)
+            detection = _grade(net, net_sigma, cfg.detection_z)
+            measurements.append(PeakMeasurement(label, center, net, gross, bg_at_center, n_peak, True,
+                                                net_sigma=net_sigma, detection=detection))
 
         provenance = AnalysisProvenance(
             tool="peaks", backend=self.name,
             params={"noise_kev": cfg.noise_kev, "fano": cfg.fano, "eps_kev": cfg.eps_kev,
-                    "window_sigma": cfg.window_sigma, "model": "fixed-centre fixed-sigma gaussian "
-                    "+ local linear background"})
+                    "window_sigma": cfg.window_sigma, "detection_z": cfg.detection_z,
+                    "detection_criterion": "Currie critical level: net >= detection_z * net_sigma "
+                    "(counting statistics) => detected; a smaller positive net => below_detection "
+                    "(upper limit); net <= 0 => measured_zero",
+                    "model": "fixed-centre fixed-sigma gaussian + local linear background"})
         return PeakMeasurementSet(measurements=tuple(measurements), provenance=provenance,
                                   diagnostics=diagnostics)
 
 
-__all__ = ["LocalFitMeasurer", "LocalFitConfig"]
+__all__ = ["LocalFitConfig", "LocalFitMeasurer"]

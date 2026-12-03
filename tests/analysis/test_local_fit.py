@@ -12,7 +12,12 @@ import numpy as np
 import pytest
 
 from axiomm.analysis.errors import PayloadValidationError
-from axiomm.analysis.peaks import LocalFitConfig, LocalFitMeasurer, NetIntensityMeasurer, get_peak_measurer
+from axiomm.analysis.peaks import (
+    LocalFitConfig,
+    LocalFitMeasurer,
+    NetIntensityMeasurer,
+    get_peak_measurer,
+)
 
 NOISE, FANO, EPS = 0.05, 0.114, 3.85e-3
 
@@ -110,3 +115,29 @@ def test_detect_line_overlaps_is_public_and_groups_unresolved_lines():
     groups = detect_line_overlaps({"Ti": 4.510, "Ba": 4.466, "Fe": 6.404}, resolution_kev=0.10)
     assert any(set(g) == {"Ti", "Ba"} for g in groups)          # Ti/Ba flagged together
     assert not any("Fe" in g for g in groups)                   # Fe is resolved
+
+
+def test_local_fit_grades_evidence_and_reports_uncertainty():
+    """Each line gets a 1-sigma net uncertainty and a Currie-level grade: a strong line is
+    'detected'; a line that is pure noise (no injected peak) is 'below_detection' or
+    'measured_zero', NEVER 'detected'. The raw fitted net is preserved regardless."""
+    a_si, a_fe = 4000.0, 120000.0
+    y, _e, gain = _two_line_spectrum(a_si=a_si, a_fe=a_fe)
+    ms = {m.label: m for m in LocalFitMeasurer(LocalFitConfig()).measure(
+        y, _Ax(y.size, gain, 0.0), {"Si": 1.740, "Fe": 6.404, "Cr": 5.415}).measurements}
+    # strong lines: detected, with a positive finite uncertainty
+    assert ms["Fe"].detection == "detected" and ms["Si"].detection == "detected"
+    assert ms["Fe"].net_sigma is not None and ms["Fe"].net_sigma > 0
+    assert ms["Fe"].net > ms["Fe"].net_sigma * LocalFitConfig().detection_z
+    # Cr has NO injected peak -> not significant: never 'detected'
+    assert ms["Cr"].detection in ("below_detection", "measured_zero")
+    # raising detection_z makes the criterion stricter (never turns a non-detection into a detection)
+    ms_strict = {m.label: m for m in LocalFitMeasurer(LocalFitConfig(detection_z=50.0)).measure(
+        y, _Ax(y.size, gain, 0.0), {"Si": 1.740, "Fe": 6.404}).measurements}
+    assert ms_strict["Si"].detection in ("below_detection", "measured_zero")  # Si now sub-threshold
+    assert ms_strict["Si"].net == pytest.approx(ms["Si"].net)                 # raw net unchanged
+
+
+def test_detection_z_must_be_nonnegative():
+    with pytest.raises(PayloadValidationError, match="detection_z"):
+        LocalFitConfig(detection_z=-1.0)

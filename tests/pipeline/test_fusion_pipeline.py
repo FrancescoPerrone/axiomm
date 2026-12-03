@@ -171,6 +171,28 @@ def _ref_overlap():
                               structural_exclude=frozenset({"O"}), family_display={"oxide": "Ox"})
 
 
+def _map_with_ti(seed=0, ny=8, nx=10, ne=600):
+    """Like _map but with a STRONG, genuinely-present Ti line (and Ca/Fe), so the overlap test
+    exercises overlap resolution rather than the detection screen on a noise-only Ti."""
+    rng = np.random.default_rng(seed)
+    e = np.arange(ne) * 0.02
+    cube = np.full((ny, nx, ne), 2.0)
+
+    def add(sl, lines):
+        for cen, amp in lines:
+            cube[sl] += amp * np.exp(-((e - cen) ** 2) / (2 * 0.05 ** 2))
+
+    add((slice(None),), [(1.740, 4000), (3.690, 8000), (4.510, 6000), (6.404, 20000)])  # Si Ca Ti Fe
+    cube = rng.poisson(np.clip(cube, 0, None)).astype(float)
+    axes = (
+        AxisSpec("y", "navigation", ny, units="µm", scale=1.0, offset=0.0, index_in_array=0),
+        AxisSpec("x", "navigation", nx, units="µm", scale=1.0, offset=0.0, index_in_array=1),
+        AxisSpec("Energy", "signal", ne, units="keV", scale=0.02, offset=0.0, index_in_array=2),
+    )
+    return AxiommSignalPayload(data=cube, axes=axes, signal_kind="signal1d",
+                               intensity_norm=np.full((ny, nx), 100.0))
+
+
 def test_ambiguous_overlap_is_flagged_and_not_silently_quantified():
     """Ti Ka and Ba La overlap below resolution: the corrected pipeline must flag `line_overlap`
     and quantify NEITHER (never invent a confident Ti or Ba from the blended peak)."""
@@ -179,13 +201,14 @@ def test_ambiguous_overlap_is_flagged_and_not_silently_quantified():
     from axiomm.analysis.quant import CompositionRules
     rules = CompositionRules(kfactor_mode="matrix_corrected", reference_element="Ca")
     r = Pipeline(groups=1, components=3, seed=0, reference=_ref_overlap(), reference_element="Ca",
-                 beam_energy_kev=13.55, composition_rules=rules).run(_map(0))
+                 beam_energy_kev=13.55, composition_rules=rules).run(_map_with_ti(0))
     assert any(d.code == "line_overlap" for d in r.diagnostics)
     for q in r.quantification:
         assert "Ti" not in q.wt_percent_element and "Ba" not in q.wt_percent_element
-    # excluding the interferent (as the diagnostic advises) resolves the other line
+    # excluding the interferent (as the diagnostic advises) resolves the other line; with a genuine,
+    # DETECTED Ti peak present it is then quantified (a noise-only Ti would stay below detection).
     r2 = Pipeline(groups=1, components=3, seed=0, reference=_ref_overlap(), reference_element="Ca",
-                  beam_energy_kev=13.55, exclude_elements={"Ba"}, composition_rules=rules).run(_map(0))
+                  beam_energy_kev=13.55, exclude_elements={"Ba"}, composition_rules=rules).run(_map_with_ti(0))
     assert any("Ti" in q.wt_percent_element for q in r2.quantification)
 
 

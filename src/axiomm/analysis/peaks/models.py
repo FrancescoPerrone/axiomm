@@ -14,6 +14,19 @@ def _is_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+#: How the evidence for one line was graded, from its fitted net and its uncertainty.
+#: ``detected`` — net is significant at the configured critical level (usable chemistry);
+#: ``below_detection`` — a small positive net below the critical level: an UPPER LIMIT /
+#:     insufficient evidence, NEVER a measured positive and NEVER a measured absence;
+#: ``measured_zero`` — net <= 0: looked and saw nothing;
+#: ``unavailable`` — the line could not be measured (out of range, too few channels);
+#: ``unknown`` — evidence was not graded (no uncertainty available, e.g. the frozen
+#:     net-intensity extractor or a hand-built measurement); consumers must treat it as
+#:     ungraded, not as detected.
+DETECTION_STATUSES: frozenset[str] = frozenset(
+    {"detected", "below_detection", "measured_zero", "unavailable", "unknown"})
+
+
 @dataclass(frozen=True)
 class PeakMeasurement:
     """Net intensity of one line, plus the facts behind it.
@@ -24,6 +37,14 @@ class PeakMeasurement:
     finite and non-negative, ``n_channels`` a non-negative integer,
     ``center_kev`` finite, and ``net`` finite (``net`` may be negative when
     background is over-subtracted).
+
+    ``net_sigma`` is the 1-sigma uncertainty on ``net`` (counting statistics
+    propagated through the extractor), or ``None`` when the extractor does not
+    report one. ``detection`` grades the evidence (see :data:`DETECTION_STATUSES`);
+    it defaults to ``"unknown"`` so an extractor that does not assess significance
+    (and every existing/hand-built measurement) is explicitly ungraded rather than
+    silently treated as detected. The raw fitted ``net`` is ALWAYS preserved
+    regardless of the grade — the grade qualifies the evidence, it does not edit it.
     """
 
     label: str
@@ -33,6 +54,8 @@ class PeakMeasurement:
     background: float   # per-channel background under the peak
     n_channels: int     # channels in the peak window
     in_range: bool      # was the line inside the axis span
+    net_sigma: float | None = None   # 1-sigma uncertainty on net, or None if not assessed
+    detection: str = "unknown"       # evidence grade; one of DETECTION_STATUSES
 
     def __post_init__(self) -> None:
         if not self.label:
@@ -55,6 +78,18 @@ class PeakMeasurement:
             raise PayloadValidationError(
                 f"PeakMeasurement.n_channels must be a non-negative integer; "
                 f"got {self.n_channels!r} for {self.label!r}."
+            )
+        if self.net_sigma is not None and not (
+                isinstance(self.net_sigma, (int, float))
+                and math.isfinite(float(self.net_sigma)) and self.net_sigma >= 0):
+            raise PayloadValidationError(
+                f"PeakMeasurement.net_sigma must be a non-negative finite number or None; "
+                f"got {self.net_sigma!r} for {self.label!r}."
+            )
+        if self.detection not in DETECTION_STATUSES:
+            raise PayloadValidationError(
+                f"PeakMeasurement.detection must be one of {sorted(DETECTION_STATUSES)}; "
+                f"got {self.detection!r} for {self.label!r}."
             )
 
 
@@ -84,4 +119,4 @@ class PeakMeasurementSet:
         return {m.label: m.net for m in self.measurements}
 
 
-__all__ = ["PeakMeasurement", "PeakMeasurementSet"]
+__all__ = ["DETECTION_STATUSES", "PeakMeasurement", "PeakMeasurementSet"]

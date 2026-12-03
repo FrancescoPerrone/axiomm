@@ -131,6 +131,62 @@ def test_secondary_fluorescence_rejects_unsupported_domain():
                                    secondary_fluorescence=True, sample_thickness_mg_cm2=50.0))
 
 
+def _graded_peaks(rows):
+    """PeakMeasurementSet with explicit detection grades (rows: sym, energy, net, sigma, grade)."""
+    return PeakMeasurementSet(measurements=tuple(
+        PeakMeasurement(s, e, float(n), float(n), 0.0, 13, True, net_sigma=sg, detection=d)
+        for s, e, n, sg, d in rows))
+
+
+def test_below_detection_cation_is_excluded_from_matrix_not_quantified():
+    # A sub-significant positive fit (noise) must NOT enter the matrix or the composition: it is
+    # recorded as excluded_not_detected, never as a measured constituent. Detected lines are kept.
+    peaks = _graded_peaks([
+        ("Si", 1.740, 2000.0, 100.0, "detected"),
+        ("Ca", 3.692, 8000.0, 90.0, "detected"),
+        ("Fe", 6.404, 60000.0, 250.0, "detected"),
+        ("Ti", 4.511, 40.0, 50.0, "below_detection"),     # noise-level positive
+    ])
+    ti = ElementRef("Ti", 4.511, 47.867, 22, ("TiO2", 1, 2), "Ka")
+    q, _k, info = quantify_matrix_corrected(
+        peaks, [SI, CA, FE, ti, OXY], excitation_kev=EXC, reference="Fe",
+        rules=CompositionRules(kfactor_mode="matrix_corrected", reference_element="Fe"))
+    assert "Ti" not in q.wt_percent_element                       # not quantified
+    assert "TiO2" not in q.wt_percent_oxide                       # no false oxide in the matrix
+    assert any(x["symbol"] == "Ti" and x["detection"] == "below_detection"
+               for x in info["excluded_not_detected"])
+    assert {"Si", "Ca", "Fe"} <= set(q.wt_percent_element)        # detected cations kept
+
+
+def test_ungraded_peaks_are_not_screened_backward_compatible():
+    # detection defaults to "unknown" (frozen net-window extractor / hand-built sets); those are
+    # NOT screened, so the corrected path is unchanged for ungraded input.
+    graded = _graded_peaks([
+        ("Si", 1.740, 2000.0, 10.0, "detected"), ("Ca", 3.692, 8000.0, 10.0, "detected"),
+        ("Fe", 6.404, 60000.0, 10.0, "detected"), ("Ti", 4.511, 40.0, 50.0, "below_detection")])
+    ungraded = _peaks([("Si", 1.740, 2000.0), ("Ca", 3.692, 8000.0),
+                       ("Fe", 6.404, 60000.0), ("Ti", 4.511, 40.0)])
+    ti = ElementRef("Ti", 4.511, 47.867, 22, ("TiO2", 1, 2), "Ka")
+    els = [SI, CA, FE, ti, OXY]
+    rules = CompositionRules(kfactor_mode="matrix_corrected", reference_element="Fe")
+    q_u, _k, info_u = quantify_matrix_corrected(ungraded, els, excitation_kev=EXC, reference="Fe", rules=rules)
+    assert "Ti" in q_u.wt_percent_element                         # ungraded Ti is quantified (as before)
+    assert info_u["excluded_not_detected"] == []
+    q_g, _k2, _info_g = quantify_matrix_corrected(graded, els, excitation_kev=EXC, reference="Fe", rules=rules)
+    assert "Ti" not in q_g.wt_percent_element                     # graded below_detection Ti screened
+
+
+def test_undetected_reference_is_rejected():
+    peaks = _graded_peaks([
+        ("Si", 1.740, 2000.0, 100.0, "detected"),
+        ("Ca", 3.692, 30.0, 60.0, "below_detection"),            # reference not detected
+        ("Fe", 6.404, 60000.0, 250.0, "detected")])
+    with pytest.raises(PayloadValidationError, match="not detected"):
+        quantify_matrix_corrected(peaks, [SI, CA, FE, OXY], excitation_kev=EXC, reference="Ca",
+                                  rules=CompositionRules(kfactor_mode="matrix_corrected",
+                                                         reference_element="Ca"))
+
+
 def test_secondary_fluorescence_empty_matrix_is_established_unity_not_failure():
     # The valid unity limiting case: an empty matrix has nothing to self-enhance from, so every
     # factor is a PHYSICALLY ESTABLISHED 1.0 with status "computed" — distinct from an "unavailable"
