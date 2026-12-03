@@ -105,16 +105,26 @@ def calibrate_detector_resolution(spectrum, energy_axis, line_energies, *, windo
         used_e.append(c)
         used_s2.append(sigma_obs ** 2)
         used_w.append(snr ** 2)                                 # weight well-measured lines more
-    if len(used_e) < 2:
+    # Require >= 2 lines at DISTINCT energies: two lines at the same energy leave the 2-parameter
+    # model (noise, fano) rank-deficient, so reject it rather than return a min-norm artefact.
+    n_distinct = len({round(e, 6) for e in used_e})
+    if n_distinct < 2:
         raise PayloadValidationError(
-            f"resolution calibration needs >= 2 lines with S/N >= {min_snr} at distinct energies; "
-            f"got {len(used_e)}. Supply stronger lines or lower min_snr.")
+            f"resolution calibration needs >= 2 lines with S/N >= {min_snr} at DISTINCT energies; "
+            f"got {len(used_e)} line(s) at {n_distinct} distinct energy(ies). Supply stronger lines "
+            "at different energies or lower min_snr.")
 
     # weighted linear regression sigma_obs^2 = noise^2 + (fano*eps) * E
     E = np.asarray(used_e)
     S2 = np.asarray(used_s2)
     W = np.asarray(used_w)
     A = np.column_stack([np.ones_like(E), E])
+    # guard against an ill-conditioned design (near-degenerate energy span)
+    span = float(E.max() - E.min())
+    if span <= 1e-3:
+        raise PayloadValidationError(
+            f"resolution calibration energy span {span:.4g} keV is too small to separate noise from "
+            "fano; supply lines spread across the spectrum.")
     WA = A * W[:, None]
     cov = np.linalg.pinv(A.T @ WA)
     coef = cov @ (WA.T @ S2)
@@ -130,7 +140,12 @@ def calibrate_detector_resolution(spectrum, energy_axis, line_energies, *, windo
         tool="peaks", backend="resolution_calibration",
         params={"model": "sigma(E)^2 = noise^2 + fano*eps*E (weighted regression on observed "
                 "second-moment widths)", "eps_kev": eps_kev, "min_snr": min_snr,
-                "n_lines_used": len(used_e), "recovered_noise_kev": noise_kev, "recovered_fano": fano,
+                "n_lines_used": len(used_e), "n_distinct_energies": n_distinct,
+                "energy_span_keV": span, "recovered_noise_kev": noise_kev, "recovered_fano": fano,
+                "uncertainty_note": "noise_kev_sigma / fano_sigma are the formal 1-sigma from the "
+                "weighted regression covariance; with few lines over a narrow energy span they can be "
+                "large (the two parameters are then weakly separated) — read them as the fit's own "
+                "confidence, not an independent transfer error.",
                 "basis": "count-space peak widths only; reference composition NOT used"})
     return ResolutionCalibration(
         noise_kev=noise_kev, fano=fano, eps_kev=eps_kev, n_lines_used=len(used_e),

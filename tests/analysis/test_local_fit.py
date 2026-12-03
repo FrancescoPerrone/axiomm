@@ -172,5 +172,15 @@ def test_calibrate_detector_resolution_recovers_known_model_count_space():
 def test_calibrate_detector_resolution_needs_two_lines():
     from axiomm.analysis.peaks import calibrate_detector_resolution
     y, gain = _multiline_spectrum(noise=0.05, fano=0.114)
-    with pytest.raises(PayloadValidationError, match=">= 2 lines"):
+    with pytest.raises(PayloadValidationError, match="DISTINCT energies"):
         calibrate_detector_resolution(y, _Ax(y.size, gain, 0.0), {"Fe": 6.404}, min_snr=8.0)
+
+
+def test_calibrate_detector_resolution_rejects_duplicate_energy():
+    # two labels at the IDENTICAL energy leave the model rank-deficient -> must be rejected, not
+    # returned as a min-norm artefact.
+    from axiomm.analysis.peaks import calibrate_detector_resolution
+    y, gain = _multiline_spectrum(noise=0.05, fano=0.114)
+    with pytest.raises(PayloadValidationError, match="DISTINCT energies"):
+        calibrate_detector_resolution(y, _Ax(y.size, gain, 0.0),
+                                      {"Fe_a": 6.404, "Fe_b": 6.404}, min_snr=8.0)
