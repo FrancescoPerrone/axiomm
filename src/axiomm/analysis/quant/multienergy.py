@@ -29,8 +29,9 @@ deterministically, so the result is invariant to acquisition order.
 from __future__ import annotations
 
 import math
-from collections import deque
 from dataclasses import dataclass, field
+
+import numpy as np
 
 from axiomm.analysis.errors import AnalysisDependencyError, PayloadValidationError
 from axiomm.analysis.models import AnalysisProvenance, Diagnostic
@@ -168,6 +169,170 @@ def _AW(sym):
     return _AWG.get(sym, 1.0)
 
 
+def _solve_joint_log(by_sym, xraw, observations, ref_idx, labels, reference, rules):
+    """Shared-response weighted least-squares in LOG space.
+
+    Unknowns are ln C[i] (per detected cation) and ln a[j] (per acquisition, with the reference's gauge
+    fixed to 0). Each detected line gives ``ln x[j,i] = ln a[j] + ln C[i]``; each pair of acquisitions
+    with a declared response gives ``ln a[j] - ln a[k] = ln(r_j/r_k)``. Solving gives ln C and its full
+    covariance, so element RATIOS and their uncertainties are GAUGE-INVARIANT (a change of reference
+    shifts every ln by a constant that cancels in differences) and a shared response cancels in a
+    same-acquisition ratio. Only the reference's connected component is identifiable; elements seen
+    only outside it are cross-indeterminate. Returns a dict with the composition, ratios + covariance
+    uncertainties, per-acquisition scales (measured and overlap-inferred), status and diagnostics.
+    """
+    z = float(getattr(rules, "detection_z", 3.0))
+    n_acq = len(observations)
+    present = [set(xraw[j]) & set(by_sym) for j in range(n_acq)]
+    # connectivity: acquisitions linked by a shared element OR a declared-response pair
+    adj = {j: set() for j in range(n_acq)}
+    for j in range(n_acq):
+        for k in range(n_acq):
+            if j != k and (present[j] & present[k] or
+                           (observations[j].relative_response and observations[k].relative_response)):
+                adj[j].add(k)
+    comp, frontier = {ref_idx}, [ref_idx]
+    while frontier:
+        for k in adj[frontier.pop()]:
+            if k not in comp:
+                comp.add(k)
+                frontier.append(k)
+    comp_acqs = sorted(comp)
+    comp_cats = sorted({s for j in comp_acqs for s in present[j]})
+    outside = sorted({s for j in range(n_acq) if j not in comp for s in present[j]} - set(comp_cats))
+
+    cidx = {s: i for i, s in enumerate(comp_cats)}
+    free = [j for j in comp_acqs if j != ref_idx]
+    aidx = {j: len(comp_cats) + m for m, j in enumerate(free)}
+    ncol = len(comp_cats) + len(free)
+    rows, ys, ws, obs_tag = [], [], [], []
+    for j in comp_acqs:
+        for s in present[j]:
+            x = xraw[j][s]["x"]
+            rel = xraw[j][s]["rel"] or 1e-6
+            if x <= 0:
+                continue
+            r = [0.0] * ncol
+            r[cidx[s]] = 1.0
+            if j != ref_idx:
+                r[aidx[j]] = 1.0
+            rows.append(r)
+            ys.append(math.log(x))
+            ws.append(1.0 / rel ** 2)
+            obs_tag.append(("line", j, s))
+    for ai in range(len(comp_acqs)):
+        for bi in range(ai + 1, len(comp_acqs)):
+            j, k = comp_acqs[ai], comp_acqs[bi]
+            rj, rk = observations[j].relative_response, observations[k].relative_response
+            if rj and rk:
+                srj = observations[j].relative_response_rel_sigma or 0.0
+                srk = observations[k].relative_response_rel_sigma or 0.0
+                r = [0.0] * ncol
+                if j != ref_idx:
+                    r[aidx[j]] += 1.0
+                if k != ref_idx:
+                    r[aidx[k]] -= 1.0
+                rows.append(r)
+                ys.append(math.log(rj / rk))
+                ws.append(1.0 / ((srj ** 2 + srk ** 2) or 1e-12))
+                obs_tag.append(("response", j, k))
+    A = np.asarray(rows, float)
+    y = np.asarray(ys, float)
+    w = np.asarray(ws, float)
+    M = A.T @ (A * w[:, None])
+    cov = np.linalg.pinv(M)
+    u = cov @ (A.T @ (w * y))
+    resid = A @ u - y
+    dof = max(len(y) - ncol, 1)
+    red_chi2 = float(np.sum(w * resid ** 2) / dof)
+
+    lnC = {s: float(u[cidx[s]]) for s in comp_cats}
+    combined = {s: math.exp(lnC[s]) for s in comp_cats}
+
+    # per-element conflict: standardized residuals of an element's line observations (anchor-invariant)
+    elem_resid = {s: [] for s in comp_cats}
+    for (kind, _j, s), rr, wi in zip(obs_tag, resid, w, strict=False):
+        if kind == "line":
+            elem_resid[s].append(rr * math.sqrt(wi))
+    n_in = {s: sum(1 for j in comp_acqs if s in present[j]) for s in comp_cats}
+    conflicted = set()
+    for s in comp_cats:
+        rs = elem_resid[s]
+        if n_in[s] >= 2 and rs:
+            # a conflict needs a standardized residual beyond z AND a material spread of the element's
+            # per-acquisition estimates on the common scale (both anchor-invariant).
+            std = max(abs(r) for r in rs)
+            lines_x = [xraw[j][s]["x"] / (math.exp(u[aidx[j]]) if j != ref_idx else 1.0)
+                       for j in comp_acqs if s in present[j] and xraw[j][s]["x"] > 0]
+            rel_spread = (max(lines_x) / min(lines_x) - 1.0) if len(lines_x) > 1 and min(lines_x) > 0 else 0.0
+            if std > z and rel_spread > _CONFLICT_FLOOR:
+                conflicted.add(s)
+
+    # reference element for ratio gauge (prefer the requested reference)
+    ref_sym = reference if reference in cidx else (comp_cats[0] if comp_cats else None)
+
+    def ratio_rel(a, b):
+        ia, ib = cidx[a], cidx[b]
+        var = cov[ia, ia] + cov[ib, ib] - 2 * cov[ia, ib]
+        return math.sqrt(max(var, 0.0))
+
+    # element status
+    status = {}
+    for s in comp_cats:
+        if s in conflicted:
+            status[s] = "conflicted"
+        elif ref_sym is not None and s != ref_sym:
+            rel = ratio_rel(s, ref_sym)
+            status[s] = ("identifiable_not_reportable" if (rel > 0 and 1.0 / rel < z)
+                         else ("joint" if n_in[s] >= 2 else "single_acquisition"))
+        else:
+            status[s] = "joint" if n_in[s] >= 2 else "single_acquisition"
+    for s in outside:
+        status[s] = "cross_indeterminate"
+
+    # per-acquisition scales: combined (from the fit), plus measured and overlap-inferred for exposure
+    ref_resp = observations[ref_idx].relative_response
+    scales = {}
+    for j in comp_acqs:
+        lab = labels[j]
+        scale = 1.0 if j == ref_idx else math.exp(u[aidx[j]])
+        rel = 0.0 if j == ref_idx else math.sqrt(max(cov[aidx[j], aidx[j]], 0.0))
+        entry = {"scale": float(scale), "rel_sigma": float(rel), "linked": True,
+                 "basis": "reference" if j == ref_idx else None}
+        meas = None
+        if observations[j].relative_response and ref_resp:
+            meas = observations[j].relative_response / ref_resp
+            entry["measured_response"] = float(meas)
+            entry["measured_response_rel_sigma"] = float(math.sqrt(
+                (observations[j].relative_response_rel_sigma or 0) ** 2
+                + (observations[ref_idx].relative_response_rel_sigma or 0) ** 2))
+        ov = _pair_scale(xraw[ref_idx], xraw[j]) if j != ref_idx else None
+        if ov is not None:
+            entry["overlap_response"] = float(ov[0])
+            entry["overlap_response_rel_sigma"] = float(ov[1] or 0.0)
+        if j != ref_idx:
+            if meas is not None:
+                entry["basis"] = "known_response"
+                if ov is not None:
+                    d = abs(math.log(ov[0] / meas))
+                    sig = math.sqrt(entry.get("measured_response_rel_sigma", 0) ** 2
+                                    + (ov[1] or 0) ** 2) or 1e-6
+                    entry["known_vs_overlap_sigma"] = round(d / sig, 2)
+                    if d > _CONFLICT_Z * sig and d > _CONFLICT_FLOOR:
+                        entry["response_cross_check"] = "disagree"
+            elif j in adj[ref_idx]:
+                entry["basis"] = "overlap"
+            else:
+                entry["basis"] = "overlap_chain"
+        scales[lab] = entry
+    for j in range(n_acq):
+        scales.setdefault(labels[j], {"scale": None, "rel_sigma": None, "basis": "unlinked",
+                                      "linked": False})
+    return {"combined": combined, "element_status": status, "acq_scales": scales,
+            "cidx": cidx, "cov": cov, "lnC": lnC, "ref_sym": ref_sym, "red_chi2": red_chi2,
+            "ratio_rel": ratio_rel, "conflicted": conflicted, "outside": outside}
+
+
 def quantify_joint(observations, elements, *, reference, rules: CompositionRules):
     """Infer one shared composition from N acquisitions. See the module docstring."""
     if _import_xraylib() is None:  # pragma: no cover
@@ -218,44 +383,37 @@ def quantify_joint(observations, elements, *, reference, rules: CompositionRules
     q = compose({s: det[ref_idx][s].net for s in det[ref_idx]})
     applied_secondary = False
     delta = float("inf")
-    scales, elem_status, elem_rel, combined = {}, {}, {}, {}
+    sol = None
     for _it in range(rules.iterations):
         mf = _mass_fractions_by_z(q.wt_percent_oxide, elements, xl)
         # effective sensitivities per acquisition (+ secondary enhancement, SAME physics as 1-energy)
-        S, enh_status = [], []
+        S = []
         for j, obs in enumerate(observations):
             cj = [by_sym[s] for s in det[j] if s in by_sym]
             if not cj:
                 S.append({})
-                enh_status.append({})
                 continue
             refj = reference if reference in {e.symbol for e in cj} else cj[0].symbol
             s_eff = dict(effective_k_factors(cj, excitation_kev=obs.excitation_kev, reference=refj,
                                              mass_fractions_by_z=mf, rules=rules).sensitivities)
-            est = {}
             if secondary:
                 fac, st = _secondary_enhancement(mf, obs.excitation_kev, rules, cj, xl)
                 if "unavailable" not in st.values():
                     s_eff = {s: s_eff[s] * (fac.get(s) or 1.0) for s in s_eff}
                     applied_secondary = True
-                est = st
             S.append(s_eff)
-            enh_status.append(est)
-        # reference-scale line estimates x[j][i] = net/S with relative variance from net_sigma
+        # per-acquisition line estimates x[j][i] = net/S with relative uncertainty from net_sigma
         xraw = []
         for j in range(len(observations)):
             xj = {}
             for s, m in det[j].items():
                 if s in by_sym and S[j].get(s, 0) > 0:
-                    x = m.net / S[j][s]
                     rel = ((m.net_sigma or 0.0) / m.net) if (m.net_sigma and m.net > 0) else None
-                    xj[s] = {"x": x, "rel": rel}
+                    xj[s] = {"x": m.net / S[j][s], "rel": rel}
             xraw.append(xj)
-
-        scales = _link_scales(observations, labels, ref_idx, xraw)
-        combined, elem_status, elem_rel, _conflicts = _combine(by_sym, xraw, scales, labels,
-                                                               rules, observations, S)
-        q_new = compose(combined) if combined else q
+        # shared-response log-WLS (anchor-invariant ratios + covariance)
+        sol = _solve_joint_log(by_sym, xraw, observations, ref_idx, labels, reference, rules)
+        q_new = compose(sol["combined"]) if sol["combined"] else q
         prev, cur = dict(q.wt_percent_element), dict(q_new.wt_percent_element)
         delta = max((abs(cur.get(s, 0.0) - prev.get(s, 0.0)) for s in set(prev) | set(cur)),
                     default=0.0)
@@ -263,10 +421,13 @@ def quantify_joint(observations, elements, *, reference, rules: CompositionRules
         if delta <= rules.tol:
             break
 
+    elem_status = dict(sol["element_status"])
     for e in cations:
         elem_status.setdefault(e.symbol, "not_detected")
+    scales = sol["acq_scales"]
+    cidx, ref_sym, ratio_rel = sol["cidx"], sol["ref_sym"], sol["ratio_rel"]
 
-    # ratios + propagated uncertainty + status
+    # ratios from the composed wt% (molar), with GAUGE-INVARIANT uncertainty from the fit covariance
     wt = dict(q.wt_percent_element)
     mol = {s: wt[s] / _AW(s) for s in wt if wt.get(s, 0) > 0}
     reportable = {"joint", "single_acquisition"}
@@ -274,13 +435,8 @@ def quantify_joint(observations, elements, *, reference, rules: CompositionRules
     for r in _RATIOS:
         a, b = r.split("/")
         sa, sb = elem_status.get(a), elem_status.get(b)
-        if a in mol and mol.get(b, 0) > 0:
-            rval[r] = mol[a] / mol[b]
-            ra, rb = elem_rel.get(a), elem_rel.get(b)
-            rrel[r] = (math.sqrt((ra or 0) ** 2 + (rb or 0) ** 2) if (ra is not None or rb is not None)
-                       else None)
-        else:
-            rval[r] = None
+        rval[r] = (mol[a] / mol[b]) if (a in mol and mol.get(b, 0) > 0) else None
+        rrel[r] = ratio_rel(a, b) if (a in cidx and b in cidx) else None
         if sa in reportable and sb in reportable:
             rstat[r] = "determined"
         elif "conflicted" in (sa, sb):
@@ -291,6 +447,8 @@ def quantify_joint(observations, elements, *, reference, rules: CompositionRules
             bad = [s for s, st in ((a, sa), (b, sb)) if st not in reportable]
             rstat[r] = f"indeterminate ({', '.join(f'{s}:{elem_status.get(s)}' for s in bad)})"
 
+    elem_rel = {s: (ratio_rel(s, ref_sym) if (s in cidx and ref_sym and s != ref_sym) else None)
+                for s in elem_status}
     diagnostics = _diagnostics(scales, elem_status)
     physics = {"requested_mode": "matrix_corrected", "secondary_requested": secondary,
                "secondary_applied": applied_secondary,
@@ -378,98 +536,6 @@ def _edge(observations, xraw, j, k):
             "n_shared": o_n, "red_chi2": o_rc}
 
 
-def _link_scales(observations, labels, ref_idx, xraw):
-    """Link each acquisition to the reference scale, propagating transitively over the link graph
-    (BFS). Edges: a known-response pair (anchor-stable r_k/r_j) or a shared-line overlap. The
-    reference is a gauge (a_ref=1); results depend on scale RATIOS, which are anchor-independent."""
-    n = len(observations)
-    ref_label = labels[ref_idx]
-    scales = {ref_label: {"scale": 1.0, "rel_sigma": 0.0, "basis": "reference", "linked": True,
-                          "path": [ref_label]}}
-    frontier = deque([ref_idx])
-    linked_idx = {ref_idx}
-    conflicts = {}
-    while frontier:
-        j = frontier.popleft()
-        for k in range(n):
-            if k in linked_idx or k == j:
-                continue
-            e = _edge(observations, xraw, j, k)
-            if e is None:
-                continue
-            a_k = scales[labels[j]]["scale"] * e["scale"]
-            rel_tot = math.sqrt(scales[labels[j]]["rel_sigma"] ** 2 + e["rel_sigma"] ** 2)
-            entry = {"scale": float(a_k), "rel_sigma": float(rel_tot),
-                     "basis": e["basis"] if j == ref_idx else f"{e['basis']}_chain",
-                     "linked": True, "path": scales[labels[j]]["path"] + [labels[k]],
-                     "linked_via": labels[j]}
-            if e["basis"] == "overlap":
-                entry["n_shared_lines"] = e["n_shared"]
-                entry["scale_dispersion"] = round(e["disp"], 4)
-                entry["scale_reduced_chi2"] = round(e["red_chi2"], 3)
-                # conflict: anchor-invariant reduced chi-square significant AND spread material
-                if e["red_chi2"] > _CONFLICT_Z ** 2 and e["disp"] > _CONFLICT_FLOOR:
-                    conflicts[labels[k]] = e["disp"]
-            if e.get("response_cross_check") == "disagree":
-                entry["response_cross_check"] = "disagree"
-                entry["known_vs_overlap_sigma"] = e.get("known_vs_overlap_sigma")
-                conflicts[labels[k]] = e.get("disp", 0.0)
-            scales[labels[k]] = entry
-            linked_idx.add(k)
-            frontier.append(k)
-    for j in range(n):
-        scales.setdefault(labels[j], {"scale": None, "rel_sigma": None, "basis": "unlinked",
-                                      "linked": False, "path": None})
-    for lab, d in conflicts.items():
-        scales[lab]["conflict_dispersion"] = round(d, 4)
-    return scales
-
-
-def _combine(by_sym, xraw, scales, labels, rules, observations, S):
-    """Combine per element over linked acquisitions; propagate line + scale uncertainty; set status
-    (joint/single/cross_indeterminate/conflicted/identifiable_not_reportable)."""
-    z = float(getattr(rules, "detection_z", 3.0))
-    combined, status, rel_out = {}, {}, {}
-    for s in by_sym:
-        contribs, seen_unlinked, conflicted_link = [], False, False
-        for j in range(len(observations)):
-            if s not in xraw[j]:
-                continue
-            sc = scales[labels[j]]
-            if not sc["linked"] or not sc["scale"]:
-                seen_unlinked = True
-                continue
-            if sc.get("conflict_dispersion") or sc.get("response_cross_check") == "disagree":
-                conflicted_link = True
-            xref = xraw[j][s]["x"] / sc["scale"]
-            rel = math.sqrt((xraw[j][s]["rel"] or 0) ** 2 + (sc["rel_sigma"] or 0) ** 2)
-            contribs.append((xref, rel))
-        if contribs:
-            n_acq = len(contribs)
-            # anchor-invariant log-space combination + reduced chi-square (same test as the scale link)
-            xhat, rel_formal, red_chi2 = _combine_log([x for x, _r in contribs],
-                                                      [r for _x, r in contribs])
-            if xhat is None:
-                continue
-            combined[s] = xhat
-            disp = (max(x for x, _r in contribs) / min(x for x, _r in contribs) - 1.0) \
-                if n_acq > 1 and min(x for x, _r in contribs) > 0 else 0.0
-            rel = rel_formal
-            if rel is not None and n_acq > 1:
-                rel = math.sqrt(rel ** 2 + disp ** 2)       # fold the disagreement into the uncertainty
-            rel_out[s] = rel
-            significant = (n_acq > 1 and red_chi2 > _CONFLICT_Z ** 2 and disp > _CONFLICT_FLOOR)
-            if conflicted_link or significant:
-                status[s] = "conflicted"
-            elif xhat > 0 and rel is not None and rel > 0 and (1.0 / rel) < z:
-                status[s] = "identifiable_not_reportable"   # combined evidence below the Currie level
-            else:
-                status[s] = "joint" if n_acq >= 2 else "single_acquisition"
-        elif seen_unlinked:
-            status[s] = "cross_indeterminate"
-    return combined, status, rel_out, {}
-
-
 def _diagnostics(scales, elem_status):
     diags = []
     for lab, sc in scales.items():
@@ -477,11 +543,10 @@ def _diagnostics(scales, elem_status):
             diags.append(Diagnostic("warning", "acquisition_unlinked",
                          f"acquisition {lab!r} is not linked to the reference scale (no known response "
                          "and no overlap path); elements seen only there are cross-indeterminate."))
-        elif sc.get("conflict_dispersion"):
+        elif sc.get("response_cross_check") == "disagree":
             diags.append(Diagnostic("warning", "cross_energy_scale_inconsistent",
-                         f"acquisition {lab!r} overlap lines disagree on the scale by "
-                         f"{sc['conflict_dispersion']*100:.0f}% — conflicting evidence; dependent "
-                         "elements are downgraded."))
+                         f"acquisition {lab!r} measured response and overlap-inferred response disagree "
+                         f"({sc.get('known_vs_overlap_sigma')} sigma) — conflicting scale evidence."))
     conflicted = sorted(s for s, st in elem_status.items() if st == "conflicted")
     if conflicted:
         diags.append(Diagnostic("warning", "joint_element_conflicted",

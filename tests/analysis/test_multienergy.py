@@ -213,6 +213,32 @@ def test_joint_n1_reduces_with_exclusions_and_convergence():
         assert r.wt_percent_element[s] == pytest.approx(qc.wt_percent_element[s], rel=1e-6)
 
 
+def test_final_ratios_anchor_invariant_and_response_cancels():
+    # The auditor's exact case: A: Ca 100, Fe 200 ; B: Ca 120, Si 80 ; 2% line uncertainties; both
+    # responses 1.0 at 10%. The FINAL Ca/Fe (and its uncertainty) must not depend on which acquisition
+    # is the reference. And Fe/Ti from a SINGLE acquisition must have the shared response cancel.
+    from axiomm.analysis.quant.multienergy import _solve_joint_log
+    by_sym = {s: REF[s] for s in ("Si", "K", "Ca", "Ti", "Fe")}
+    empty = PeakMeasurementSet(measurements=())
+    obs = [AcquisitionObservation(13.55, empty, "A", relative_response=1.0, relative_response_rel_sigma=0.10),
+           AcquisitionObservation(4.6, empty, "B", relative_response=1.0, relative_response_rel_sigma=0.10)]
+    xraw = [{"Ca": {"x": 100.0, "rel": 0.02}, "Fe": {"x": 200.0, "rel": 0.02}},
+            {"Ca": {"x": 120.0, "rel": 0.02}, "Si": {"x": 80.0, "rel": 0.02}}]
+    import math
+    res = {}
+    for ref_idx in (0, 1):
+        sol = _solve_joint_log(by_sym, xraw, obs, ref_idx, ["A", "B"], "Ca", RULES)
+        cafe = math.exp(sol["lnC"]["Ca"] - sol["lnC"]["Fe"])
+        res[ref_idx] = (cafe, sol["ratio_rel"]("Ca", "Fe"))
+    assert res[0][0] == pytest.approx(res[1][0], rel=1e-9)       # Ca/Fe value anchor-invariant
+    assert res[0][1] == pytest.approx(res[1][1], rel=1e-9)       # and its uncertainty
+    # Fe/Ti both in A: the shared response uncertainty cancels -> ~sqrt(2)*2%, no 10% response term
+    xraw2 = [{"Ca": {"x": 100.0, "rel": 0.02}, "Fe": {"x": 200.0, "rel": 0.02}, "Ti": {"x": 50.0, "rel": 0.02}},
+             {"Ca": {"x": 120.0, "rel": 0.02}, "Si": {"x": 80.0, "rel": 0.02}}]
+    sol = _solve_joint_log(by_sym, xraw2, obs, 0, ["A", "B"], "Ca", RULES)
+    assert sol["ratio_rel"]("Fe", "Ti") == pytest.approx(math.sqrt(2) * 0.02, rel=0.1)
+
+
 def test_pair_scale_conflict_is_anchor_invariant():
     # the auditor's exact case: Ca,K = (100,100) in A and (200,252) in B, 8% relative. The conflict
     # decision must be IDENTICAL whether A or B is the anchor (it was anchor-dependent before).
@@ -270,4 +296,7 @@ def test_joint_conflicting_overlap_flagged():
     obsA = AcquisitionObservation(4.6, a, "lowE")
     obsB = AcquisitionObservation(13.55, PeakMeasurementSet(measurements=tuple(bad)), "highE")
     r = quantify_joint([obsA, obsB], ELS, reference="Ca", rules=RULES)
-    assert any(d.code == "cross_energy_scale_inconsistent" for d in r.diagnostics)
+    # the conflict is attributed to the specific element whose two acquisitions disagree (K)
+    assert r.element_status["K"] == "conflicted"
+    assert any(d.code == "joint_element_conflicted" for d in r.diagnostics)
+    assert r.ratio_status["K/Ca"].startswith("not_reportable")
