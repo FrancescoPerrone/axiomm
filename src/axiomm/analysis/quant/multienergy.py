@@ -48,6 +48,11 @@ from axiomm.analysis.quant.matrix_correction import (
 from axiomm.analysis.quant.models import KFactorSet
 
 _RATIOS = ["Ca/Fe", "Ca/Ti", "Fe/Si", "K/Ca", "Ti/Fe", "Ca/Si", "K/Si"]
+# a disagreement is a CONFLICT only when it is statistically SIGNIFICANT: larger than this many
+# times the formal (uncertainty-propagated) sigma, and above a small floor. So a given percentage
+# disagreement is tolerated at low SNR (within the noise) and flagged at high SNR (beyond it).
+_CONFLICT_Z = 3.0
+_CONFLICT_FLOOR = 0.03
 
 
 @dataclass(frozen=True)
@@ -314,9 +319,9 @@ def _pair_scale(xj, xk):
         wsum += w
         vals.append(a)
     scale = num / wsum if wsum else sum(vals) / len(vals)
-    rel_sigma = (1.0 / math.sqrt(wsum)) / scale if wsum and scale else None
+    rel_formal = (1.0 / math.sqrt(wsum)) / scale if wsum and scale else 0.0
     disp = (max(vals) / min(vals) - 1.0) if len(vals) > 1 and min(vals) > 0 else 0.0
-    return scale, rel_sigma, len(shared), disp
+    return scale, rel_formal, len(shared), disp
 
 
 def _edge(observations, xraw, j, k):
@@ -352,9 +357,9 @@ def _link_scales(observations, labels, ref_idx, xraw):
             e = _edge(observations, xraw, j, k)
             if e is None:
                 continue
-            scale_kj, rel, basis, disp, n_sh = e
+            scale_kj, rel_formal, basis, disp, n_sh = e
             a_k = scales[labels[j]]["scale"] * scale_kj
-            rel_tot = math.sqrt(scales[labels[j]]["rel_sigma"] ** 2 + rel ** 2 + disp ** 2)
+            rel_tot = math.sqrt(scales[labels[j]]["rel_sigma"] ** 2 + rel_formal ** 2 + disp ** 2)
             entry = {"scale": float(a_k), "rel_sigma": float(rel_tot),
                      "basis": basis if j == ref_idx else f"{basis}_chain",
                      "linked": True, "path": scales[labels[j]]["path"] + [labels[k]],
@@ -362,7 +367,8 @@ def _link_scales(observations, labels, ref_idx, xraw):
             if basis == "overlap":
                 entry["n_shared_lines"] = n_sh
                 entry["scale_dispersion"] = round(disp, 4)
-                if disp > 0.10:
+                # conflict only if the overlap lines disagree SIGNIFICANTLY beyond their uncertainty
+                if disp > max(_CONFLICT_Z * rel_formal, _CONFLICT_FLOOR):
                     conflicts[labels[k]] = disp
             scales[labels[k]] = entry
             linked_idx.add(k)
@@ -400,15 +406,25 @@ def _combine(by_sym, xraw, scales, labels, rules, observations, S):
             xhat = sum(x * w for x, w, _v in contribs) / wsum
             sig = math.sqrt(1.0 / wsum) if wsum else None
             combined[s] = xhat
-            rel_out[s] = (sig / xhat) if (sig is not None and xhat > 0) else None
             n_acq = len(contribs)
-            # per-element consistency: do the scaled estimates agree within uncertainty?
+            # per-element cross-acquisition dispersion: a LARGE disagreement is a genuine conflict
+            # (the acquisitions do not share one composition for this element); a smaller one is not
+            # treated as unreportable but INFLATES the reported uncertainty, so the stated sigma
+            # reflects the disagreement instead of hiding it.
             xs = [x for x, _w, _v in contribs]
             disp = (max(xs) / min(xs) - 1.0) if n_acq > 1 and min(xs) > 0 else 0.0
-            if conflicted_link or disp > 0.15:
+            rel_formal = (sig / xhat) if (sig is not None and xhat > 0) else None
+            rel = rel_formal
+            if rel is not None and n_acq > 1:
+                rel = math.sqrt(rel ** 2 + disp ** 2)       # fold the disagreement into the uncertainty
+            rel_out[s] = rel
+            # conflict only if the per-element disagreement is significant beyond its uncertainty
+            significant = (n_acq > 1 and rel_formal is not None
+                           and disp > max(_CONFLICT_Z * rel_formal, _CONFLICT_FLOOR))
+            if conflicted_link or significant:
                 status[s] = "conflicted"
-            elif xhat > 0 and sig is not None and xhat < z * sig:
-                status[s] = "identifiable_not_reportable"   # identifiable but combined evidence weak
+            elif xhat > 0 and rel is not None and (xhat * rel) > 0 and (1.0 / rel) < z:
+                status[s] = "identifiable_not_reportable"   # combined evidence below the Currie level
             else:
                 status[s] = "joint" if n_acq >= 2 else "single_acquisition"
         elif seen_unlinked:
