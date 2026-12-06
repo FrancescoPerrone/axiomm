@@ -93,8 +93,11 @@ Status legend: **API** = implemented + tested in the package; **UI** = deferred 
 ## 6. Joint multi-energy composition inference (prototype)
 - **API entry point:** `axiomm.analysis.quant.quantify_joint(observations, elements, *, reference,
   rules)` with `AcquisitionObservation(excitation_kev, peaks, label, relative_response)` → `JointQuantResult`.
-- **Config fields:** per-acquisition `relative_response` (response on a common external scale, anchor-
-  stable); otherwise reuses `CompositionRules` (incl. `secondary_fluorescence`, `detection_z`).
+- **Config fields:** per-acquisition `relative_response` (+ optional `relative_response_rel_sigma`) —
+  response on a common external scale, anchor-stable; otherwise reuses `CompositionRules` (incl.
+  `secondary_fluorescence`, `detection_z`). Scale uncertainty + conflict are anchor-invariant
+  (log-space + reduced-χ²); when a measured response and an overlap both link a pair the measured
+  exposure is used and the overlap is cross-checked (`response_cross_check`).
 - **Result / status fields:** `element_status` (joint / single_acquisition / cross_indeterminate /
   conflicted / identifiable_not_reportable / not_detected), `element_rel_sigma`, `acquisition_scales`
   (scale + basis: reference/known_response/overlap/overlap_chain/unlinked + path), `ratio_status`,
