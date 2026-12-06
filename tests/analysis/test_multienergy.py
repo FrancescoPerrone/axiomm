@@ -120,6 +120,99 @@ def test_joint_is_order_independent():
     assert ab.reference_acquisition == ba.reference_acquisition  # deterministic reference
 
 
+def test_joint_transitive_chain_links_through_middle():
+    # acq3 shares no line with the reference, only with acq2, which shares with acq1 -> acq3 must be
+    # linked transitively (overlap_chain), and its unique element placed on the reference scale.
+    # Fe-Ti (a1) -- Ti -- Ca (a2) -- Ca -- Si (a3): a1 and a3 share NO line; both link only through a2.
+    a1 = AcquisitionObservation(13.55, _fwd(["Fe", "Ti"], 13.55, 1.0), "e1")
+    a2 = AcquisitionObservation(5.0, _fwd(["Ti", "Ca"], 5.0, 2.0), "e2")
+    a3 = AcquisitionObservation(4.2, _fwd(["Ca", "Si"], 4.2, 3.0), "e3")
+    r = quantify_joint([a1, a2, a3], ELS, reference="Fe", rules=RULES)
+    assert all(r.acquisition_scales[lab]["linked"] for lab in ("e1", "e2", "e3"))     # all linked
+    assert any("chain" in r.acquisition_scales[lab]["basis"] for lab in ("e1", "e2", "e3"))  # transitive
+    assert r.element_status["Si"] in ("single_acquisition", "joint")                 # placed on ref scale
+    assert r.element_status["Fe"] in ("single_acquisition", "joint")
+    assert r.ratio_status["Fe/Si"] == "determined"
+    true_fe_si = (_ELMF["Fe"] / ATW["Fe"]) / (_ELMF["Si"] / ATW["Si"])
+    assert _ratio(r.wt_percent_element, "Fe", "Si") == pytest.approx(true_fe_si, rel=0.1)
+
+
+def test_joint_known_response_without_overlap_links():
+    # no shared line at all; the two acquisitions are linked by their known responses (common scale).
+    a1 = AcquisitionObservation(13.55, _fwd(["Ti", "Fe"], 13.55, 1.0), "hi", relative_response=1.0)
+    a2 = AcquisitionObservation(4.2, _fwd(["Si", "K"], 4.2, 2.5), "lo", relative_response=2.5)
+    r = quantify_joint([a1, a2], ELS, reference="Fe", rules=RULES)
+    assert all(r.acquisition_scales[lab]["linked"] for lab in ("hi", "lo"))
+    assert any(r.acquisition_scales[lab]["basis"] == "known_response" for lab in ("hi", "lo"))
+    assert r.element_status["Si"] in ("single_acquisition", "joint")
+    assert r.ratio_status["Fe/Si"] == "determined"
+
+
+def test_joint_response_convention_is_anchor_stable():
+    # The determined ratios must not depend on which acquisition is auto-chosen as the reference.
+    # Give both a known response; flip which one has more detected lines to flip the anchor.
+    hi = AcquisitionObservation(13.55, _fwd(["Si", "K", "Ca", "Ti", "Fe"], 13.55, 1.0), "hi",
+                                relative_response=1.0)
+    lo = AcquisitionObservation(4.2, _fwd(["Si", "K", "Ca"], 4.2, 2.5), "lo", relative_response=2.5)
+    r1 = quantify_joint([hi, lo], ELS, reference="Ca", rules=RULES)
+    r2 = quantify_joint([lo, hi], ELS, reference="Ca", rules=RULES)   # order flipped
+    assert _ratio(r1.wt_percent_element, "Fe", "Si") == pytest.approx(
+        _ratio(r2.wt_percent_element, "Fe", "Si"), rel=1e-9)
+
+
+def test_joint_disconnected_component_is_unlinked():
+    # ref {Fe,Ti,Ca}; {Si,K} forms its own component (shares nothing with ref) -> unlinked.
+    a1 = AcquisitionObservation(13.55, _fwd(["Fe", "Ti", "Ca"], 13.55, 1.0), "ref")
+    a2 = AcquisitionObservation(4.2, _fwd(["Si", "K"], 4.2, 2.0), "b")
+    a3 = AcquisitionObservation(4.2, _fwd(["Si"], 4.2, 2.0), "c")                     # shares Si w/ b only
+    r = quantify_joint([a1, a2, a3], ELS, reference="Ca", rules=RULES)
+    assert r.acquisition_scales["b"]["linked"] is False
+    assert r.element_status["Si"] == "cross_indeterminate"
+    assert r.ratio_status["Fe/Si"].startswith("indeterminate")
+
+
+def test_joint_ratio_uncertainty_is_propagated():
+    a1 = AcquisitionObservation(4.6, _fwd(["Si", "K", "Ca"], 4.6, 1.0), "lowE")
+    a2 = AcquisitionObservation(13.55, _fwd(["Ca", "Ti", "Fe"], 13.55, 3.7), "highE")
+    r = quantify_joint([a1, a2], ELS, reference="Ca", rules=RULES)
+    assert r.ratio_status["Fe/Si"] == "determined"
+    assert r.ratio_rel_sigma["Fe/Si"] is not None and r.ratio_rel_sigma["Fe/Si"] > 0
+
+
+def test_joint_applies_same_secondary_physics_as_single_energy():
+    rules = CompositionRules(kfactor_mode="matrix_corrected", reference_element="Ca",
+                             secondary_fluorescence=True)
+    a1 = AcquisitionObservation(4.6, _fwd(["Si", "K", "Ca"], 4.6, 1.0), "lowE")
+    a2 = AcquisitionObservation(13.55, _fwd(["Si", "K", "Ca", "Ti", "Fe"], 13.55, 2.0), "highE",
+                                relative_response=2.0)
+    r = quantify_joint([a1, a2], ELS, reference="Ca", rules=rules)
+    assert r.physics["secondary_requested"] is True and r.physics["secondary_applied"] is True
+    assert r.physics["fluorescence_order"] == 2
+
+
+def test_joint_n1_reduces_with_exclusions_and_convergence():
+    # N=1 must reproduce the single-energy corrected result EXACTLY, including below-detection
+    # exclusions and convergence/reportability.
+    from axiomm.analysis.peaks.models import PeakMeasurement
+    from axiomm.analysis.peaks.models import PeakMeasurementSet as PMS
+    base = {m.label: m for m in _fwd(["Si", "K", "Ca", "Ti", "Fe"], 13.55, 1.0).measurements}
+    # force Ti below detection
+    ms = []
+    for s, m in base.items():
+        det = "below_detection" if s == "Ti" else m.detection
+        net = 5.0 if s == "Ti" else m.net
+        ms.append(PeakMeasurement(s, m.center_kev, net, net, 0.0, 13, True,
+                                  net_sigma=max(m.net_sigma or 1.0, 1.0), detection=det))
+    obs = AcquisitionObservation(13.55, PMS(measurements=tuple(ms)), "only")
+    r = quantify_joint([obs], ELS, reference="Ca", rules=RULES)
+    qc, _k, _i = quantify_matrix_corrected(obs.peaks, ELS, excitation_kev=13.55, reference="Ca",
+                                           rules=RULES)
+    assert ("Ti" not in r.wt_percent_element) == ("Ti" not in qc.wt_percent_element)
+    assert r.element_status["Ti"] == "not_detected"
+    for s in ("Si", "Ca", "Fe"):
+        assert r.wt_percent_element[s] == pytest.approx(qc.wt_percent_element[s], rel=1e-6)
+
+
 def test_joint_conflicting_overlap_flagged():
     # two shared lines (Ca, K) whose scales disagree -> conflicting-evidence diagnostic.
     a = _fwd(["Si", "K", "Ca"], 4.6, 1.0)

@@ -2,38 +2,34 @@
 
 The single-energy corrected path quantifies ONE acquisition. This module infers ONE shared cation
 composition from N co-registered acquisitions that differ in excitation energy (and may differ in
-coverage, detector response and exposure). It consumes the already-extracted per-line estimates and
-their uncertainties (a :class:`PeakMeasurementSet` per acquisition, as produced by the local-fit
-extractor), so the contribution of *joint inference* is measured independently of any new spectral
-fitter.
+coverage, detector response and exposure). It consumes the already-extracted, graded per-line
+estimates and their uncertainties (a :class:`PeakMeasurementSet` per acquisition), so the
+contribution of *joint inference* is measured independently of any new spectral fitter.
 
-Model.  For acquisition ``j`` and line ``i`` the measured net is modelled as
-``I[j,i] = a[j] * C[i] * S[j,i] + noise`` where ``C[i]`` is the shared cation amount, ``S[j,i]`` the
-effective sensitivity of line ``i`` at acquisition ``j`` (production at that excitation x detector
-efficiency x matrix absorption, from :func:`effective_k_factors`, iterated with the matrix), and
-``a[j]`` an unknown per-acquisition scale (flux x live-time x solid angle). The scale is the crux of
-identifiability: with an independent unknown ``a[j]`` per acquisition, the cross-energy ratio of two
-elements seen in *different* acquisitions is NOT determined by composition alone. The prototype
-therefore links acquisitions to a reference scale only when the evidence allows, and otherwise
-reports the affected quantities as indeterminate rather than forcing a shared composition:
+Model.  ``I[j,i] = a[j] * C[i] * S[j,i] + noise``: one shared composition ``C``, a per-acquisition
+unknown scale ``a[j]`` (flux x live-time x solid angle), and the effective sensitivity ``S[j,i]`` from
+the single-energy machinery (SAME production/detector/matrix/secondary physics, iterated with the
+matrix). The scale is the crux of identifiability. Acquisitions are linked to the reference scale
+through a graph whose edges are either a known ``relative_response`` or a line DETECTED in both of a
+pair (an overlap); the scale propagates transitively along the graph (a chain links through the
+middle). Acquisitions outside the reference's connected component are ``unlinked`` and any element
+seen only there is ``cross_indeterminate`` — reported as such, never forced onto the shared
+composition. Conflicting overlap evidence downgrades the status of what it compromises.
 
-* ``relative_response`` given for an acquisition  -> scale known (``basis="known_response"``);
-* a line DETECTED in both that acquisition and the reference (an overlap) fixes the scale ratio
-  (``basis="overlap"``);
-* neither                                          -> the acquisition is ``unlinked`` and any element
-  seen only there is ``cross_indeterminate``.
+Uncertainty.  Each line's ``net_sigma`` and the response-scale uncertainty are propagated into the
+per-element estimate and into the reported ratios. A quantity that is identifiable in principle but
+whose combined evidence is not significant (Currie level on the combined estimate) is
+``identifiable_not_reportable`` — distinct from ``cross_indeterminate`` and from ``not_detected``.
 
-Estimator.  Per element, the reference-scale estimate ``x[i] = (I[j,i]/S[j,i]) / a[j]`` is combined
-across the linked acquisitions that detect it by inverse-variance weighting (variance propagated from
-``net_sigma``); the combined ``x`` is turned into element/oxide wt% by the frozen Cliff-Lorimer
-oxide stoichiometry (so this reuses, not reinvents, the normalisation). The matrix is iterated
-self-consistently, exactly as the single-energy path. N=1 reduces to the single-energy corrected
-result under equivalent settings, and the result is invariant to acquisition order.
+N=1 delegates to the single-energy corrected path, so one acquisition reproduces it EXACTLY
+(exclusions, convergence, secondary, reportability). The reference acquisition is chosen
+deterministically, so the result is invariant to acquisition order.
 """
 
 from __future__ import annotations
 
 import math
+from collections import deque
 from dataclasses import dataclass, field
 
 from axiomm.analysis.errors import AnalysisDependencyError, PayloadValidationError
@@ -44,25 +40,27 @@ from axiomm.analysis.quant.kfactors import _import_xraylib
 from axiomm.analysis.quant.matrix_correction import (
     CompositionRules,
     _mass_fractions_by_z,
+    _secondary_enhancement,
+    _validate_secondary_domain,
     effective_k_factors,
+    quantify_matrix_corrected,
 )
 from axiomm.analysis.quant.models import KFactorSet
 
-_NONDETECTED = {"below_detection", "measured_zero", "unavailable"}
+_RATIOS = ["Ca/Fe", "Ca/Ti", "Fe/Si", "K/Ca", "Ti/Fe", "Ca/Si", "K/Si"]
 
 
 @dataclass(frozen=True)
 class AcquisitionObservation:
-    """One acquisition's extracted line evidence at a single excitation energy.
-
-    ``peaks`` carries the per-line net, ``net_sigma`` and ``detection`` grade (from the local-fit
-    extractor). ``relative_response`` is the acquisition's scale relative to the reference acquisition
-    when it is independently known (e.g. from a flux monitor / standards), else ``None``.
-    """
+    """One acquisition's extracted line evidence at a single excitation energy."""
 
     excitation_kev: float
     peaks: PeakMeasurementSet
     label: str = ""
+    # Known response (flux x live-time x solid-angle) on a COMMON external scale (e.g. a flux
+    # monitor), in arbitrary but consistent units shared across acquisitions. Only the RATIO between
+    # acquisitions matters, so this is anchor-stable: two acquisitions that both declare it are linked
+    # by r_k/r_j regardless of which is auto-chosen as the reference. None = unknown.
     relative_response: float | None = None
 
     def __post_init__(self):
@@ -77,14 +75,19 @@ class AcquisitionObservation:
 
 @dataclass
 class JointQuantResult:
-    """Shared composition inferred jointly from N acquisitions, with identifiability status."""
+    """Shared composition inferred jointly from N acquisitions, with identifiability + uncertainty."""
 
     wt_percent_element: dict
     wt_percent_oxide: dict
     reference_element: str
-    element_status: dict        # sym -> joint | single_acquisition | cross_indeterminate | not_detected
-    acquisition_scales: dict    # label -> {scale, basis, linked}
-    ratio_status: dict          # "Ca/Fe" -> determined | indeterminate(reason)
+    element_status: dict        # sym -> joint|single_acquisition|cross_indeterminate|conflicted|
+    #                                    identifiable_not_reportable|not_detected
+    element_rel_sigma: dict     # sym -> relative 1-sigma on the combined estimate (or None)
+    acquisition_scales: dict    # label -> {scale, rel_sigma, basis, linked, path}
+    ratio_status: dict          # "Ca/Fe" -> determined | indeterminate(reason) | not_reportable
+    ratio_value: dict           # "Ca/Fe" -> molar cation ratio (or None)
+    ratio_rel_sigma: dict       # "Ca/Fe" -> relative 1-sigma on the ratio (or None)
+    physics: dict               # requested vs applied (mode, secondary order, ...)
     converged: bool
     n_acquisitions: int
     reference_acquisition: str
@@ -93,51 +96,65 @@ class JointQuantResult:
 
 
 def _detected(ps) -> dict:
-    """{symbol: PeakMeasurement} for lines graded detected (or ungraded 'unknown' = not screened)."""
     out = {}
     for m in ps.measurements:
         if m.label == "O":
             continue
-        if m.detection == "detected" or m.detection == "unknown":
+        if m.detection in ("detected", "unknown"):
             out[m.label] = m
     return out
 
 
-def _sensitivities(cations, excitation_kev, reference_sym, mf, rules, xl):
-    """Absolute effective sensitivities S_eff[i] at one excitation for the current matrix."""
-    refs = [e for e in cations]
-    ref = reference_sym if reference_sym in {e.symbol for e in refs} else refs[0].symbol
-    kf = effective_k_factors(refs, excitation_kev=excitation_kev, reference=ref,
-                             mass_fractions_by_z=mf, rules=rules)
-    return dict(kf.sensitivities)
-
-
 def _identity_kfactors(symbols, reference):
-    """A KFactorSet with unit k-factors, so quantify() turns combined x[i] straight into wt% via the
-    frozen oxide stoichiometry (C_i proportional to x_i)."""
     return KFactorSet(k_factors={s: 1.0 for s in symbols}, sensitivities={s: 1.0 for s in symbols},
                       reference_element=reference, excitation_kev=0.0,
                       provenance=AnalysisProvenance(tool="quant", backend="joint_identity", params={}))
 
 
 def _choose_reference_acquisition(observations):
-    """Deterministic, order-independent: the acquisition detecting the most cations; ties broken by
-    excitation energy then label."""
-    scored = []
-    for idx, obs in enumerate(observations):
-        n_det = len(_detected(obs.peaks))
-        scored.append((-n_det, obs.excitation_kev, obs.label or str(idx), idx))
+    """Deterministic, order-independent: most detected cations; ties by excitation then label."""
+    scored = [(-len(_detected(obs.peaks)), obs.excitation_kev, obs.label or str(i), i)
+              for i, obs in enumerate(observations)]
     scored.sort()
     return scored[0][3]
 
 
-def quantify_joint(observations, elements, *, reference, rules: CompositionRules):
-    """Infer one shared composition from N acquisitions. See the module docstring for the model.
+def _as_joint_result(q, info, reference, label):
+    """Wrap a single-energy (QuantResult, info) as a JointQuantResult (N=1 equivalence)."""
+    cc = (q.provenance.params.get("composition_correction", {}) if q.provenance else {})
+    wt = dict(q.wt_percent_element)
+    status = {s: "single_acquisition" for s in wt}
+    for x in cc.get("excluded_not_detected", []):
+        status[x["symbol"]] = "not_detected"
+    ratios, rval = {}, {}
+    mol = {s: wt[s] / _AW(s) for s in wt if wt.get(s, 0) > 0}
+    for r in _RATIOS:
+        a, b = r.split("/")
+        v = (mol[a] / mol[b]) if a in mol and mol.get(b, 0) > 0 else None
+        rval[r] = v
+        ratios[r] = "determined" if v is not None else "indeterminate (not detected)"
+    prov = AnalysisProvenance(tool="quant", backend="joint_multienergy",
+                              params={"n_acquisitions": 1, "reduces_to": "single_energy_corrected",
+                                      "composition_correction": cc})
+    return JointQuantResult(
+        wt_percent_element=wt, wt_percent_oxide=dict(q.wt_percent_oxide), reference_element=reference,
+        element_status=status, element_rel_sigma={}, acquisition_scales={
+            label: {"scale": 1.0, "rel_sigma": 0.0, "basis": "reference", "linked": True, "path": [label]}},
+        ratio_status=ratios, ratio_value=rval, ratio_rel_sigma={},
+        physics={"requested_mode": "matrix_corrected"},     # overwritten by the caller with full detail
+        converged=bool(info.get("converged", True)), n_acquisitions=1, reference_acquisition=label,
+        provenance=prov, diagnostics=list(getattr(q, "diagnostics", []) or []))
 
-    ``observations`` is a list of :class:`AcquisitionObservation` (one per excitation). ``elements``
-    are the cation + O element refs (as for the single-energy path). Returns a
-    :class:`JointQuantResult`.
-    """
+
+_AWG = {}
+
+
+def _AW(sym):
+    return _AWG.get(sym, 1.0)
+
+
+def quantify_joint(observations, elements, *, reference, rules: CompositionRules):
+    """Infer one shared composition from N acquisitions. See the module docstring."""
     if _import_xraylib() is None:  # pragma: no cover
         raise AnalysisDependencyError("xraylib is required for joint quantification.")
     xl = _import_xraylib()
@@ -146,118 +163,84 @@ def quantify_joint(observations, elements, *, reference, rules: CompositionRules
     cations = [e for e in elements if e.symbol != "O"]
     by_sym = {e.symbol: e for e in cations}
     o_ref = [e for e in elements if e.symbol == "O"]
-    ref_idx = _choose_reference_acquisition(observations)
-    ref_obs = observations[ref_idx]
-    ref_label = ref_obs.label or f"acq{ref_idx}"
+    global _AWG
+    _AWG = {e.symbol: e.atomic_weight for e in elements}
+    secondary = bool(getattr(rules, "secondary_fluorescence", False))
+    if secondary:
+        _validate_secondary_domain(rules, cations)          # explicit reject of unsupported combos
 
-    # detected lines + their net/sigma per acquisition (ref-first for determinism)
-    det = [(_detected(obs.peaks)) for obs in observations]
+    # N=1 -> delegate to the single-energy corrected path for EXACT equivalence
+    if len(observations) == 1:
+        obs = observations[0]
+        q, _k, info = quantify_matrix_corrected(obs.peaks, elements, excitation_kev=obs.excitation_kev,
+                                                reference=reference, rules=rules)
+        res = _as_joint_result(q, info, reference, obs.label or "acq0")
+        res.physics = {"requested_mode": "matrix_corrected", "secondary_requested": secondary,
+                       "secondary_applied": (info.get("secondary_fluorescence", {}) or {}).get("applied", False)
+                       if secondary else False, "fluorescence_order": 2 if secondary else 0}
+        return res
+
     labels = [obs.label or f"acq{i}" for i, obs in enumerate(observations)]
+    ref_idx = _choose_reference_acquisition(observations)
+    ref_label = labels[ref_idx]
+    det = [_detected(obs.peaks) for obs in observations]
+    if not det[ref_idx]:
+        raise PayloadValidationError(
+            f"the reference acquisition {ref_label!r} detected no cation; cannot anchor joint inference.")
 
-    # iteration-0 matrix from the reference acquisition's detected cations (identity sensitivities)
     def compose(x_by_sym):
-        syms = [s for s in x_by_sym if s in by_sym]
-        if reference in syms:
-            ref_sym = reference
-        elif syms:
-            ref_sym = syms[0]
-        else:
-            raise PayloadValidationError(
-                "joint inference found no usable (detected, linked) cation to quantify.")
+        syms = [s for s in x_by_sym if s in by_sym and x_by_sym[s] is not None]
+        ref_sym = reference if reference in syms else (syms[0] if syms else None)
+        if ref_sym is None:
+            raise PayloadValidationError("joint inference found no usable cation to quantify.")
         qels = [by_sym[s] for s in syms] + list(o_ref)
         peaks = PeakMeasurementSet(measurements=tuple(
             PeakMeasurement(s, by_sym[s].line_energy_kev, float(max(x_by_sym[s], 0.0)),
                             float(max(x_by_sym[s], 0.0)), 0.0, 1, True) for s in syms))
-        q = quantify(peaks, _identity_kfactors(syms, ref_sym), qels)
-        return q
+        return quantify(peaks, _identity_kfactors(syms, ref_sym), qels)
 
-    # seed x from the reference acquisition alone (uncorrected: x = net, S=1)
-    x_seed = {s: det[ref_idx][s].net for s in det[ref_idx]}
-    if not x_seed:
-        raise PayloadValidationError(
-            f"the reference acquisition {ref_label!r} detected no cation; cannot anchor joint inference.")
-    q = compose(x_seed)
-
+    # seed matrix from the reference acquisition alone
+    q = compose({s: det[ref_idx][s].net for s in det[ref_idx]})
+    applied_secondary = False
     delta = float("inf")
-    scales = {}
-    elem_status = {}
-    combined_x = {}
-    per_elem_dispersion = {}
+    scales, elem_status, elem_rel, combined = {}, {}, {}, {}
     for _it in range(rules.iterations):
         mf = _mass_fractions_by_z(q.wt_percent_oxide, elements, xl)
-        # effective sensitivities per acquisition for the current matrix
-        S = []
+        # effective sensitivities per acquisition (+ secondary enhancement, SAME physics as 1-energy)
+        S, enh_status = [], []
         for j, obs in enumerate(observations):
             cj = [by_sym[s] for s in det[j] if s in by_sym]
-            S.append(_sensitivities(cj, obs.excitation_kev, reference, mf, rules, xl) if cj else {})
-        # reference-scale estimates x[j][i] = (I/S) ; a[ref]=1
+            if not cj:
+                S.append({})
+                enh_status.append({})
+                continue
+            refj = reference if reference in {e.symbol for e in cj} else cj[0].symbol
+            s_eff = dict(effective_k_factors(cj, excitation_kev=obs.excitation_kev, reference=refj,
+                                             mass_fractions_by_z=mf, rules=rules).sensitivities)
+            est = {}
+            if secondary:
+                fac, st = _secondary_enhancement(mf, obs.excitation_kev, rules, cj, xl)
+                if "unavailable" not in st.values():
+                    s_eff = {s: s_eff[s] * (fac.get(s) or 1.0) for s in s_eff}
+                    applied_secondary = True
+                est = st
+            S.append(s_eff)
+            enh_status.append(est)
+        # reference-scale line estimates x[j][i] = net/S with relative variance from net_sigma
         xraw = []
         for j in range(len(observations)):
             xj = {}
             for s, m in det[j].items():
                 if s in by_sym and S[j].get(s, 0) > 0:
-                    xj[s] = {"x": m.net / S[j][s],
-                             "var": ((m.net_sigma or 0.0) / S[j][s]) ** 2 if m.net_sigma else None}
+                    x = m.net / S[j][s]
+                    rel = ((m.net_sigma or 0.0) / m.net) if (m.net_sigma and m.net > 0) else None
+                    xj[s] = {"x": x, "rel": rel}
             xraw.append(xj)
-        # link each acquisition's scale a[j] to the reference
-        scales = {ref_label: {"scale": 1.0, "basis": "reference", "linked": True}}
-        for j, obs in enumerate(observations):
-            if j == ref_idx:
-                continue
-            lab = labels[j]
-            if obs.relative_response is not None:
-                scales[lab] = {"scale": float(obs.relative_response), "basis": "known_response",
-                               "linked": True}
-                continue
-            shared = [s for s in xraw[j] if s in xraw[ref_idx]]
-            if shared:
-                # a[j] = x[j,i0]/x[ref,i0] for a shared element (C_i0 common), inverse-variance mean
-                num, wsum, vals = 0.0, 0.0, []
-                for s in shared:
-                    xr = xraw[ref_idx][s]["x"]
-                    if xr > 0:
-                        a = xraw[j][s]["x"] / xr
-                        w = 1.0 / (xraw[j][s]["var"] or 1.0)
-                        num += a * w
-                        wsum += w
-                        vals.append(a)
-                a_j = (num / wsum) if wsum > 0 else (sum(vals) / len(vals))
-                disp = (max(vals) / min(vals) - 1.0) if len(vals) > 1 and min(vals) > 0 else 0.0
-                scales[lab] = {"scale": float(a_j), "basis": "overlap", "linked": True,
-                               "n_shared_lines": len(shared), "scale_dispersion": round(disp, 4)}
-            else:
-                scales[lab] = {"scale": None, "basis": "unlinked", "linked": False}
 
-        # combine per element over LINKED acquisitions that detect it
-        combined_x, elem_status, per_elem_dispersion = {}, {}, {}
-        unlinked_only = {}
-        for s in by_sym:
-            contribs = []  # (x_on_ref_scale, weight)
-            seen_unlinked = False
-            for j in range(len(observations)):
-                if s not in xraw[j]:
-                    continue
-                sc = scales[labels[j]]
-                if not sc["linked"] or not sc["scale"]:
-                    seen_unlinked = True
-                    continue
-                xref = xraw[j][s]["x"] / sc["scale"]
-                w = 1.0 / (xraw[j][s]["var"] / sc["scale"] ** 2) if xraw[j][s]["var"] else 1.0
-                contribs.append((xref, w, j))
-            if contribs:
-                wsum = sum(w for _x, w, _j in contribs)
-                combined_x[s] = sum(x * w for x, w, _j in contribs) / wsum
-                n_acq = len(contribs)
-                elem_status[s] = "joint" if n_acq >= 2 else "single_acquisition"
-                if n_acq >= 2:
-                    xs = [x for x, _w, _j in contribs]
-                    per_elem_dispersion[s] = round(max(xs) / min(xs) - 1.0, 4) if min(xs) > 0 else None
-            elif seen_unlinked:
-                elem_status[s] = "cross_indeterminate"
-                unlinked_only[s] = True
-            # else: not detected anywhere -> omitted (reported not_detected below)
-
-        q_new = compose(combined_x) if combined_x else q
+        scales = _link_scales(observations, labels, ref_idx, xraw)
+        combined, elem_status, elem_rel, _conflicts = _combine(by_sym, xraw, scales, labels,
+                                                               rules, observations, S)
+        q_new = compose(combined) if combined else q
         prev, cur = dict(q.wt_percent_element), dict(q_new.wt_percent_element)
         delta = max((abs(cur.get(s, 0.0) - prev.get(s, 0.0)) for s in set(prev) | set(cur)),
                     default=0.0)
@@ -265,60 +248,197 @@ def quantify_joint(observations, elements, *, reference, rules: CompositionRules
         if delta <= rules.tol:
             break
 
-    # elements never detected anywhere
     for e in cations:
         elem_status.setdefault(e.symbol, "not_detected")
 
-    # ratio identifiability: indeterminate if either element is cross_indeterminate or missing
-    ratio_status = {}
-    for a, b in (("Ca", "Fe"), ("Ca", "Ti"), ("Fe", "Si"), ("K", "Ca"), ("Ti", "Fe"),
-                 ("Ca", "Si"), ("K", "Si")):
+    # ratios + propagated uncertainty + status
+    wt = dict(q.wt_percent_element)
+    mol = {s: wt[s] / _AW(s) for s in wt if wt.get(s, 0) > 0}
+    reportable = {"joint", "single_acquisition"}
+    rstat, rval, rrel = {}, {}, {}
+    for r in _RATIOS:
+        a, b = r.split("/")
         sa, sb = elem_status.get(a), elem_status.get(b)
-        det_ok = {"joint", "single_acquisition"}
-        if sa in det_ok and sb in det_ok:
-            ratio_status[f"{a}/{b}"] = "determined"
+        if a in mol and mol.get(b, 0) > 0:
+            rval[r] = mol[a] / mol[b]
+            ra, rb = elem_rel.get(a), elem_rel.get(b)
+            rrel[r] = (math.sqrt((ra or 0) ** 2 + (rb or 0) ** 2) if (ra is not None or rb is not None)
+                       else None)
         else:
-            bad = [s for s, st in ((a, sa), (b, sb)) if st not in det_ok]
-            ratio_status[f"{a}/{b}"] = f"indeterminate ({', '.join(bad)}: {sa if a in bad else ''}{sb if b in bad else ''})"
+            rval[r] = None
+        if sa in reportable and sb in reportable:
+            rstat[r] = "determined"
+        elif "conflicted" in (sa, sb):
+            rstat[r] = f"not_reportable (conflicted: {a if sa=='conflicted' else b})"
+        elif "identifiable_not_reportable" in (sa, sb):
+            rstat[r] = "identifiable_not_reportable"
+        else:
+            bad = [s for s, st in ((a, sa), (b, sb)) if st not in reportable]
+            rstat[r] = f"indeterminate ({', '.join(f'{s}:{elem_status.get(s)}' for s in bad)})"
 
-    diagnostics = []
-    for lab, sc in scales.items():
-        if not sc["linked"]:
-            diagnostics.append(Diagnostic(
-                "warning", "acquisition_unlinked",
-                f"acquisition {lab!r} shares no detected line with the reference and has no known "
-                "relative response; elements seen only there are cross-indeterminate (not forced "
-                "onto the shared composition)."))
-        elif sc.get("scale_dispersion", 0.0) and sc["scale_dispersion"] > 0.1:
-            diagnostics.append(Diagnostic(
-                "warning", "cross_energy_scale_inconsistent",
-                f"acquisition {lab!r} overlap lines disagree on the scale by "
-                f"{sc['scale_dispersion']*100:.0f}% — the acquisitions may not share one composition "
-                "or one scale (conflicting evidence)."))
-    for s, disp in per_elem_dispersion.items():
-        if disp is not None and disp > 0.15:
-            diagnostics.append(Diagnostic(
-                "warning", "cross_energy_element_inconsistent",
-                f"element {s!r} differs by {disp*100:.0f}% between acquisitions after scaling; its "
-                "joint estimate averages conflicting evidence."))
-
+    diagnostics = _diagnostics(scales, elem_status)
+    physics = {"requested_mode": "matrix_corrected", "secondary_requested": secondary,
+               "secondary_applied": applied_secondary,
+               "fluorescence_order": 2 if applied_secondary else 0,
+               "sensitivity_model": "effective_k_factors (production x detector x matrix"
+               + (" x secondary" if applied_secondary else "") + "), iterated — matched to single-energy"}
     prov = AnalysisProvenance(
         tool="quant", backend="joint_multienergy",
-        params={"model": "I[j,i]=a[j] C[i] S[j,i]; shared composition, per-acquisition scale; "
-                "inverse-variance combination of reference-scaled line estimates; matrix iterated",
+        params={"model": "I[j,i]=a[j] C[i] S[j,i]; graph-linked scale; inverse-variance combination; "
+                "matrix iterated; uncertainty propagated from lines and scale",
                 "n_acquisitions": len(observations), "reference_acquisition": ref_label,
                 "excitations_kev": [obs.excitation_kev for obs in observations],
                 "acquisition_scales": scales, "element_status": elem_status,
-                "ratio_status": ratio_status, "converged": bool(delta <= rules.tol),
-                "assumptions": "one shared composition; linear response; scale identifiable only via "
-                "known response or an overlap line; unlinked acquisitions' unique elements are "
-                "reported indeterminate, never forced"})
+                "element_rel_sigma": elem_rel, "ratio_status": rstat, "ratio_rel_sigma": rrel,
+                "physics": physics, "converged": bool(delta <= rules.tol)})
     return JointQuantResult(
-        wt_percent_element=dict(q.wt_percent_element), wt_percent_oxide=dict(q.wt_percent_oxide),
-        reference_element=reference, element_status=elem_status, acquisition_scales=scales,
-        ratio_status=ratio_status, converged=bool(delta <= rules.tol),
-        n_acquisitions=len(observations), reference_acquisition=ref_label,
-        provenance=prov, diagnostics=diagnostics)
+        wt_percent_element=wt, wt_percent_oxide=dict(q.wt_percent_oxide), reference_element=reference,
+        element_status=elem_status, element_rel_sigma=elem_rel, acquisition_scales=scales,
+        ratio_status=rstat, ratio_value=rval, ratio_rel_sigma=rrel, physics=physics,
+        converged=bool(delta <= rules.tol), n_acquisitions=len(observations),
+        reference_acquisition=ref_label, provenance=prov, diagnostics=diagnostics)
+
+
+def _pair_scale(xj, xk):
+    """Scale a[k]/a[j] from the lines shared (detected) by acquisitions j,k, inverse-variance, with a
+    dispersion that flags contradictory overlap. Returns (scale, rel_sigma, n_shared, dispersion)."""
+    shared = [s for s in xj if s in xk and xj[s]["x"] > 0 and xk[s]["x"] > 0]
+    if not shared:
+        return None
+    num, wsum, vals = 0.0, 0.0, []
+    for s in shared:
+        a = xk[s]["x"] / xj[s]["x"]
+        rel = math.sqrt((xj[s]["rel"] or 0) ** 2 + (xk[s]["rel"] or 0) ** 2)
+        w = 1.0 / (rel ** 2) if rel else 1.0
+        num += a * w
+        wsum += w
+        vals.append(a)
+    scale = num / wsum if wsum else sum(vals) / len(vals)
+    rel_sigma = (1.0 / math.sqrt(wsum)) / scale if wsum and scale else None
+    disp = (max(vals) / min(vals) - 1.0) if len(vals) > 1 and min(vals) > 0 else 0.0
+    return scale, rel_sigma, len(shared), disp
+
+
+def _edge(observations, xraw, j, k):
+    """Scale a[k]/a[j] linking acquisitions j,k, or None. A known-response edge (both declare a
+    response) uses r_k/r_j and is anchor-stable; else a shared-line overlap edge. Returns
+    (scale_kj, rel_sigma, basis, dispersion, n_shared)."""
+    rj, rk = observations[j].relative_response, observations[k].relative_response
+    if rj is not None and rk is not None and rj > 0:
+        return (rk / rj, 0.0, "known_response", 0.0, 0)
+    ps = _pair_scale(xraw[j], xraw[k])
+    if ps is None:
+        return None
+    scale_kj, rel, n_sh, disp = ps
+    return (scale_kj, rel or 0.0, "overlap", disp or 0.0, n_sh)
+
+
+def _link_scales(observations, labels, ref_idx, xraw):
+    """Link each acquisition to the reference scale, propagating transitively over the link graph
+    (BFS). Edges: a known-response pair (anchor-stable r_k/r_j) or a shared-line overlap. The
+    reference is a gauge (a_ref=1); results depend on scale RATIOS, which are anchor-independent."""
+    n = len(observations)
+    ref_label = labels[ref_idx]
+    scales = {ref_label: {"scale": 1.0, "rel_sigma": 0.0, "basis": "reference", "linked": True,
+                          "path": [ref_label]}}
+    frontier = deque([ref_idx])
+    linked_idx = {ref_idx}
+    conflicts = {}
+    while frontier:
+        j = frontier.popleft()
+        for k in range(n):
+            if k in linked_idx or k == j:
+                continue
+            e = _edge(observations, xraw, j, k)
+            if e is None:
+                continue
+            scale_kj, rel, basis, disp, n_sh = e
+            a_k = scales[labels[j]]["scale"] * scale_kj
+            rel_tot = math.sqrt(scales[labels[j]]["rel_sigma"] ** 2 + rel ** 2 + disp ** 2)
+            entry = {"scale": float(a_k), "rel_sigma": float(rel_tot),
+                     "basis": basis if j == ref_idx else f"{basis}_chain",
+                     "linked": True, "path": scales[labels[j]]["path"] + [labels[k]],
+                     "linked_via": labels[j]}
+            if basis == "overlap":
+                entry["n_shared_lines"] = n_sh
+                entry["scale_dispersion"] = round(disp, 4)
+                if disp > 0.10:
+                    conflicts[labels[k]] = disp
+            scales[labels[k]] = entry
+            linked_idx.add(k)
+            frontier.append(k)
+    for j in range(n):
+        scales.setdefault(labels[j], {"scale": None, "rel_sigma": None, "basis": "unlinked",
+                                      "linked": False, "path": None})
+    for lab, d in conflicts.items():
+        scales[lab]["conflict_dispersion"] = round(d, 4)
+    return scales
+
+
+def _combine(by_sym, xraw, scales, labels, rules, observations, S):
+    """Combine per element over linked acquisitions; propagate line + scale uncertainty; set status
+    (joint/single/cross_indeterminate/conflicted/identifiable_not_reportable)."""
+    z = float(getattr(rules, "detection_z", 3.0))
+    combined, status, rel_out = {}, {}, {}
+    for s in by_sym:
+        contribs, seen_unlinked, conflicted_link = [], False, False
+        for j in range(len(observations)):
+            if s not in xraw[j]:
+                continue
+            sc = scales[labels[j]]
+            if not sc["linked"] or not sc["scale"]:
+                seen_unlinked = True
+                continue
+            if sc.get("conflict_dispersion"):
+                conflicted_link = True
+            xref = xraw[j][s]["x"] / sc["scale"]
+            rel = math.sqrt((xraw[j][s]["rel"] or 0) ** 2 + (sc["rel_sigma"] or 0) ** 2)
+            var = (rel * xref) ** 2 if rel else (xref ** 2 if xref else 1.0)
+            contribs.append((xref, 1.0 / var if var else 1.0, var))
+        if contribs:
+            wsum = sum(w for _x, w, _v in contribs)
+            xhat = sum(x * w for x, w, _v in contribs) / wsum
+            sig = math.sqrt(1.0 / wsum) if wsum else None
+            combined[s] = xhat
+            rel_out[s] = (sig / xhat) if (sig is not None and xhat > 0) else None
+            n_acq = len(contribs)
+            # per-element consistency: do the scaled estimates agree within uncertainty?
+            xs = [x for x, _w, _v in contribs]
+            disp = (max(xs) / min(xs) - 1.0) if n_acq > 1 and min(xs) > 0 else 0.0
+            if conflicted_link or disp > 0.15:
+                status[s] = "conflicted"
+            elif xhat > 0 and sig is not None and xhat < z * sig:
+                status[s] = "identifiable_not_reportable"   # identifiable but combined evidence weak
+            else:
+                status[s] = "joint" if n_acq >= 2 else "single_acquisition"
+        elif seen_unlinked:
+            status[s] = "cross_indeterminate"
+    return combined, status, rel_out, {}
+
+
+def _diagnostics(scales, elem_status):
+    diags = []
+    for lab, sc in scales.items():
+        if not sc["linked"]:
+            diags.append(Diagnostic("warning", "acquisition_unlinked",
+                         f"acquisition {lab!r} is not linked to the reference scale (no known response "
+                         "and no overlap path); elements seen only there are cross-indeterminate."))
+        elif sc.get("conflict_dispersion"):
+            diags.append(Diagnostic("warning", "cross_energy_scale_inconsistent",
+                         f"acquisition {lab!r} overlap lines disagree on the scale by "
+                         f"{sc['conflict_dispersion']*100:.0f}% — conflicting evidence; dependent "
+                         "elements are downgraded."))
+    conflicted = sorted(s for s, st in elem_status.items() if st == "conflicted")
+    if conflicted:
+        diags.append(Diagnostic("warning", "joint_element_conflicted",
+                     f"elements {conflicted} have conflicting cross-acquisition evidence and are not "
+                     "reportable."))
+    weak = sorted(s for s, st in elem_status.items() if st == "identifiable_not_reportable")
+    if weak:
+        diags.append(Diagnostic("info", "joint_identifiable_not_reportable",
+                     f"elements {weak} are identifiable but their combined evidence is below the "
+                     "reporting (Currie) level."))
+    return diags
 
 
 __all__ = ["AcquisitionObservation", "JointQuantResult", "quantify_joint"]
