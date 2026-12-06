@@ -325,3 +325,49 @@ def test_joint_conflicting_overlap_flagged():
     assert r.element_status["K"] == "conflicted"
     assert any(d.code == "joint_element_conflicted" for d in r.diagnostics)
     assert r.ratio_status["K/Ca"].startswith("not_reportable")
+
+
+def _mono(sym_nets, exc, label, resp=1.0, resp_sigma=0.10):
+    import math
+    ms = tuple(PeakMeasurement(s, REF[s].line_energy_kev, n, n, 0.0, 1, True,
+                               net_sigma=math.sqrt(n), detection="detected")
+               for s, n in sym_nets.items())
+    return AcquisitionObservation(exc, PeakMeasurementSet(measurements=ms), label,
+                                  relative_response=resp, relative_response_rel_sigma=resp_sigma)
+
+
+def test_monitor_readings_independent_each_used_once():
+    # N>=3 INDEPENDENT 10% monitor readings with NO overlap: the B/A scale uncertainty is sqrt(2)*10%,
+    # and adding a third acquisition must NOT shrink it (each monitor reading informs its own
+    # acquisition once; it was being double-counted via all-pairs difference constraints -> 11.55%).
+    import math
+    A = _mono({"Ca": 1.0e4, "Fe": 1.0e4}, 13.55, "A")      # reference (most cations)
+    B = _mono({"Si": 1.0e4}, 4.6, "B")
+    C = _mono({"Ti": 1.0e4}, 8.0, "C")
+    r2 = quantify_joint([A, B], ELS, reference="Ca", rules=RULES)
+    r3 = quantify_joint([A, B, C], ELS, reference="Ca", rules=RULES)
+    s2 = r2.acquisition_scales["B"]["rel_sigma"]
+    s3 = r3.acquisition_scales["B"]["rel_sigma"]
+    assert s2 == pytest.approx(math.sqrt(2) * 0.10, rel=0.02)
+    assert s3 == pytest.approx(s2, rel=1e-6)                # the third acquisition does not change B/A
+    # and a third independent reading does not sharpen C relative to A either
+    assert r3.acquisition_scales["C"]["rel_sigma"] == pytest.approx(math.sqrt(2) * 0.10, rel=0.02)
+
+
+def test_quantify_joint_anchor_invariant_under_genuine_anchor_change():
+    # Flip which acquisition is auto-chosen as the reference (same excitation + cation count -> the
+    # choice falls to the label), on identical physics linked by the Ca overlap. The final ratio
+    # VALUES, their uncertainties and the statuses must not depend on the anchor.
+    a_lines = _fwd(["Ca", "Fe"], 13.55, 1.0)
+    b_lines = _fwd(["Ca", "Si"], 13.55, 1.5)               # a real cross-energy scale a_B/a_A = 1.5
+    cfg1 = [AcquisitionObservation(13.55, a_lines, "aaa"),
+            AcquisitionObservation(13.55, b_lines, "bbb")]  # ref = "aaa"
+    cfg2 = [AcquisitionObservation(13.55, a_lines, "zzz"),
+            AcquisitionObservation(13.55, b_lines, "bbb")]  # ref = "bbb"
+    r1 = quantify_joint(cfg1, ELS, reference="Ca", rules=RULES)
+    r2 = quantify_joint(cfg2, ELS, reference="Ca", rules=RULES)
+    assert r1.reference_acquisition != r2.reference_acquisition   # a genuine change of anchor
+    for ratio in ("Ca/Fe", "Fe/Si", "Ca/Si"):
+        assert r1.ratio_value[ratio] == pytest.approx(r2.ratio_value[ratio], rel=1e-6)
+        assert r1.ratio_rel_sigma[ratio] == pytest.approx(r2.ratio_rel_sigma[ratio], rel=1e-6)
+        assert r1.ratio_status[ratio] == r2.ratio_status[ratio]

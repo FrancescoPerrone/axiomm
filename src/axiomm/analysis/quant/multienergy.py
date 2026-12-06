@@ -173,8 +173,10 @@ def _solve_joint_log(by_sym, xraw, observations, ref_idx, labels, reference, rul
     """Shared-response weighted least-squares in LOG space.
 
     Unknowns are ln C[i] (per detected cation) and ln a[j] (per acquisition, with the reference's gauge
-    fixed to 0). Each detected line gives ``ln x[j,i] = ln a[j] + ln C[i]``; each pair of acquisitions
-    with a declared response gives ``ln a[j] - ln a[k] = ln(r_j/r_k)``. Solving gives ln C and its full
+    fixed to 0). Each detected line gives ``ln x[j,i] = ln a[j] + ln C[i]``; each acquisition with a
+    declared response contributes ONE independent reading ``ln a[j] - g = ln(r_j)`` against a shared
+    nuisance offset ``g`` (so N independent monitor readings carry N pieces of information, not N(N-1)/2
+    redundant pairwise differences). Solving gives ln C and its full
     covariance, so element RATIOS and their uncertainties are GAUGE-INVARIANT (a change of reference
     shifts every ln by a constant that cancels in differences) and a shared response cancels in a
     same-acquisition ratio. Only the reference's connected component is identifiable; elements seen
@@ -205,6 +207,16 @@ def _solve_joint_log(by_sym, xraw, observations, ref_idx, labels, reference, rul
     free = [j for j in comp_acqs if j != ref_idx]
     aidx = {j: len(comp_cats) + m for m, j in enumerate(free)}
     ncol = len(comp_cats) + len(free)
+    # Monitor readings are INDEPENDENT per-acquisition measurements of the response on a common external
+    # scale, so each contributes its information ONCE: we add a single shared nuisance offset `g` (the
+    # unknown monitor-to-scale constant) and enter each declared reading as one observation
+    # ``ln a[j] - g = ln(r_j)``. (Encoding them instead as all-pairs differences ``ln a_j - ln a_k`` was
+    # cyclically redundant and spuriously shrank the scale covariance for N >= 3 — e.g. B/A from 14.14%
+    # to 11.55% with three independent 10% readings.)
+    resp_acqs = [j for j in comp_acqs if observations[j].relative_response]
+    gidx = ncol if resp_acqs else None
+    if gidx is not None:
+        ncol += 1
     rows, ys, ws, obs_tag = [], [], [], []
     for j in comp_acqs:
         for s in present[j]:
@@ -220,22 +232,17 @@ def _solve_joint_log(by_sym, xraw, observations, ref_idx, labels, reference, rul
             ys.append(math.log(x))
             ws.append(1.0 / rel ** 2)
             obs_tag.append(("line", j, s))
-    for ai in range(len(comp_acqs)):
-        for bi in range(ai + 1, len(comp_acqs)):
-            j, k = comp_acqs[ai], comp_acqs[bi]
-            rj, rk = observations[j].relative_response, observations[k].relative_response
-            if rj and rk:
-                srj = observations[j].relative_response_rel_sigma or 0.0
-                srk = observations[k].relative_response_rel_sigma or 0.0
-                r = [0.0] * ncol
-                if j != ref_idx:
-                    r[aidx[j]] += 1.0
-                if k != ref_idx:
-                    r[aidx[k]] -= 1.0
-                rows.append(r)
-                ys.append(math.log(rj / rk))
-                ws.append(1.0 / ((srj ** 2 + srk ** 2) or 1e-12))
-                obs_tag.append(("response", j, k))
+    for j in resp_acqs:
+        rj = observations[j].relative_response
+        srj = observations[j].relative_response_rel_sigma or 0.0
+        r = [0.0] * ncol
+        if j != ref_idx:
+            r[aidx[j]] = 1.0
+        r[gidx] = -1.0
+        rows.append(r)
+        ys.append(math.log(rj))
+        ws.append(1.0 / (srj ** 2 or 1e-12))
+        obs_tag.append(("response", j, j))
     A = np.asarray(rows, float)
     y = np.asarray(ys, float)
     w = np.asarray(ws, float)
