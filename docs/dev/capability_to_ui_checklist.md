@@ -90,6 +90,24 @@ Status legend: **API** = implemented + tested in the package; **UI** = deferred 
   `::test_undetected_reference_in_one_cluster_does_not_crash_the_map`,
   `::test_matrix_prior_round_trips_through_pipeline_and_provenance`.)
 
+## 6. Joint multi-energy composition inference (prototype)
+- **API entry point:** `axiomm.analysis.quant.quantify_joint(observations, elements, *, reference,
+  rules)` with `AcquisitionObservation(excitation_kev, peaks, label, relative_response)` → `JointQuantResult`.
+- **Config fields:** per-acquisition `relative_response` (response on a common external scale, anchor-
+  stable); otherwise reuses `CompositionRules` (incl. `secondary_fluorescence`, `detection_z`).
+- **Result / status fields:** `element_status` (joint / single_acquisition / cross_indeterminate /
+  conflicted / identifiable_not_reportable / not_detected), `element_rel_sigma`, `acquisition_scales`
+  (scale + basis: reference/known_response/overlap/overlap_chain/unlinked + path), `ratio_status`,
+  `ratio_value`, `ratio_rel_sigma`, `physics` (requested vs applied, fluorescence order), provenance.
+- **Intended UI representation (deferred):** a multi-acquisition composition view — per-element status
+  badge, per-acquisition scale + how it was linked, ratios with their uncertainty, and
+  indeterminate/conflicted ratios marked (not hidden); a cross-energy-consistency indicator.
+- **Verification criterion:** transitive-chain linking, anchor/order stability, known-response-without-
+  overlap, disconnected → cross_indeterminate, significance-scaled conflict, ratio-uncertainty
+  propagation, secondary-in-joint, and N=1 = single-energy exactly (incl. exclusions).
+  (`tests/analysis/test_multienergy.py`, 13 tests.) Not yet ready for a quantitative multi-energy
+  accuracy claim — gated on a cross-energy-consistent sensitivity model.
+
 ---
 
 ## Remaining instrument-information requirements (not software)
