@@ -239,6 +239,31 @@ def test_final_ratios_anchor_invariant_and_response_cancels():
     assert sol["ratio_rel"]("Fe", "Ti") == pytest.approx(math.sqrt(2) * 0.02, rel=0.1)
 
 
+def test_overlap_absorbs_known_common_multiplier_without_shifting_ratios():
+    # Multiplying every line of ONE acquisition by a common factor is a pure response change; with an
+    # overlap link the joint solver absorbs it into that acquisition's scale and the composition ratios
+    # are unchanged (only the scale moves).
+    import math
+
+    from axiomm.analysis.quant.multienergy import _solve_joint_log
+    by_sym = {s: REF[s] for s in ("Si", "K", "Ca", "Ti", "Fe")}
+    empty = PeakMeasurementSet(measurements=())
+    obs = [AcquisitionObservation(13.55, empty, "A"), AcquisitionObservation(4.6, empty, "B")]
+    base = [{"Ca": {"x": 100.0, "rel": 0.02}, "Fe": {"x": 200.0, "rel": 0.02}},
+            {"Ca": {"x": 120.0, "rel": 0.02}, "Si": {"x": 80.0, "rel": 0.02}}]   # Ca overlap
+    M = 3.5
+    mult = [base[0], {k: {"x": v["x"] * M, "rel": v["rel"]} for k, v in base[1].items()}]
+    s0 = _solve_joint_log(by_sym, base, obs, 0, ["A", "B"], "Ca", RULES)
+    s1 = _solve_joint_log(by_sym, mult, obs, 0, ["A", "B"], "Ca", RULES)
+    # ratios unchanged
+    for a, bb in (("Ca", "Fe"), ("Fe", "Si"), ("Ca", "Si")):
+        r0 = math.exp(s0["lnC"][a] - s0["lnC"][bb])
+        r1 = math.exp(s1["lnC"][a] - s1["lnC"][bb])
+        assert r0 == pytest.approx(r1, rel=1e-6)
+    # the acquisition-B scale absorbs the multiplier (ratio of scales == M)
+    assert s1["acq_scales"]["B"]["scale"] / s0["acq_scales"]["B"]["scale"] == pytest.approx(M, rel=1e-6)
+
+
 def test_pair_scale_conflict_is_anchor_invariant():
     # the auditor's exact case: Ca,K = (100,100) in A and (200,252) in B, 8% relative. The conflict
     # decision must be IDENTICAL whether A or B is the anchor (it was anchor-dependent before).
