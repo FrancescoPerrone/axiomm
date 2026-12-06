@@ -193,11 +193,13 @@ def _solve_joint_log(by_sym, xraw, observations, ref_idx, labels, reference, rul
             if j != k and (present[j] & present[k] or
                            (observations[j].relative_response and observations[k].relative_response)):
                 adj[j].add(k)
-    comp, frontier = {ref_idx}, [ref_idx]
+    comp, frontier, parent = {ref_idx}, [ref_idx], {}
     while frontier:
-        for k in adj[frontier.pop()]:
+        cur = frontier.pop()
+        for k in adj[cur]:
             if k not in comp:
                 comp.add(k)
+                parent[k] = cur                      # the node it links through (for the link graph)
                 frontier.append(k)
     comp_acqs = sorted(comp)
     comp_cats = sorted({s for j in comp_acqs for s in present[j]})
@@ -340,6 +342,7 @@ def _solve_joint_log(by_sym, xraw, observations, ref_idx, labels, reference, rul
             entry["overlap_response"] = float(ov[0])
             entry["overlap_response_rel_sigma"] = float(ov[1] or 0.0)
         if j != ref_idx:
+            entry["linked_via"] = labels[parent.get(j, ref_idx)]   # the node this one links through
             if meas is not None:
                 entry["basis"] = "known_response"
                 if ov is not None:
