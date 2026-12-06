@@ -213,6 +213,50 @@ def test_joint_n1_reduces_with_exclusions_and_convergence():
         assert r.wt_percent_element[s] == pytest.approx(qc.wt_percent_element[s], rel=1e-6)
 
 
+def test_pair_scale_conflict_is_anchor_invariant():
+    # the auditor's exact case: Ca,K = (100,100) in A and (200,252) in B, 8% relative. The conflict
+    # decision must be IDENTICAL whether A or B is the anchor (it was anchor-dependent before).
+    from axiomm.analysis.quant.multienergy import _CONFLICT_FLOOR, _CONFLICT_Z, _pair_scale
+    xA = {"Ca": {"x": 100.0, "rel": 0.08}, "K": {"x": 100.0, "rel": 0.08}}
+    xB = {"Ca": {"x": 200.0, "rel": 0.08}, "K": {"x": 252.0, "rel": 0.08}}
+    ab = _pair_scale(xA, xB)
+    ba = _pair_scale(xB, xA)
+    assert ab[1] == pytest.approx(ba[1], rel=1e-9)          # same relative sigma
+    assert ab[4] == pytest.approx(ba[4], rel=1e-9)          # same reduced chi-square (anchor-invariant)
+    conflict_ab = ab[4] > _CONFLICT_Z ** 2 and ab[3] > _CONFLICT_FLOOR
+    conflict_ba = ba[4] > _CONFLICT_Z ** 2 and ba[3] > _CONFLICT_FLOOR
+    assert conflict_ab == conflict_ba                       # the decision does not depend on the anchor
+
+
+def test_pair_scale_flags_high_snr_disagreement_both_directions():
+    # the SAME 26% disagreement at 2% precision is a genuine conflict, symmetrically.
+    from axiomm.analysis.quant.multienergy import _CONFLICT_Z, _pair_scale
+    xA = {"Ca": {"x": 100.0, "rel": 0.02}, "K": {"x": 100.0, "rel": 0.02}}
+    xB = {"Ca": {"x": 200.0, "rel": 0.02}, "K": {"x": 252.0, "rel": 0.02}}
+    for xj, xk in ((xA, xB), (xB, xA)):
+        _s, _r, _n, disp, rc = _pair_scale(xj, xk)
+        assert rc > _CONFLICT_Z ** 2 and disp > 0.03        # flagged in both directions
+
+
+def test_known_response_overlap_cross_check_flags_disagreement():
+    # measured exposure (relative_response) AND an overlap line present; when the overlap implies a
+    # different scale than the measured exposure, the cross-check flags disagreement.
+    from axiomm.analysis.quant.multienergy import AcquisitionObservation as AO
+    from axiomm.analysis.quant.multienergy import _edge
+    # x values with tight (2%) uncertainty so the disagreement is significant
+    xraw = [{"Ca": {"x": 100.0, "rel": 0.02}}, {"Ca": {"x": 300.0, "rel": 0.02}}]  # overlap scale 3.0
+    empty = PeakMeasurementSet(measurements=())
+    agree = [AO(13.55, empty, "a", relative_response=1.0, relative_response_rel_sigma=0.02),
+             AO(4.6, empty, "b", relative_response=3.0, relative_response_rel_sigma=0.02)]   # matches 3.0
+    disagree = [AO(13.55, empty, "a", relative_response=1.0, relative_response_rel_sigma=0.02),
+                AO(4.6, empty, "b", relative_response=2.0, relative_response_rel_sigma=0.02)]  # 2.0 != 3.0
+    e_ok = _edge(agree, xraw, 0, 1)
+    e_bad = _edge(disagree, xraw, 0, 1)
+    assert e_ok["basis"] == "known_response" and e_ok.get("response_cross_check") != "disagree"
+    assert e_bad["basis"] == "known_response" and e_bad["scale"] == 2.0          # measured exposure used
+    assert e_bad.get("response_cross_check") == "disagree"                       # but disagreement flagged
+
+
 def test_joint_conflicting_overlap_flagged():
     # two shared lines (Ca, K) whose scales disagree -> conflicting-evidence diagnostic.
     a = _fwd(["Si", "K", "Ca"], 4.6, 1.0)

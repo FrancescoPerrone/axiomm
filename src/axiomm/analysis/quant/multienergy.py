@@ -48,9 +48,12 @@ from axiomm.analysis.quant.matrix_correction import (
 from axiomm.analysis.quant.models import KFactorSet
 
 _RATIOS = ["Ca/Fe", "Ca/Ti", "Fe/Si", "K/Ca", "Ti/Fe", "Ca/Si", "K/Si"]
-# a disagreement is a CONFLICT only when it is statistically SIGNIFICANT: larger than this many
-# times the formal (uncertainty-propagated) sigma, and above a small floor. So a given percentage
-# disagreement is tolerated at low SNR (within the noise) and flagged at high SNR (beyond it).
+# a disagreement is a CONFLICT only when it is statistically SIGNIFICANT and MATERIAL. Significance is
+# measured by the reduced chi-square of the per-line (log-)scale estimates about their weighted mean,
+# which is ANCHOR-INVARIANT (ln(1/a) residuals equal -ln(a) residuals); a conflict needs reduced
+# chi-square above _CONFLICT_Z**2 AND a relative spread above a small floor. So a given percentage
+# disagreement is tolerated at low SNR and flagged at high SNR, and the decision never depends on
+# which acquisition is the reference.
 _CONFLICT_Z = 3.0
 _CONFLICT_FLOOR = 0.03
 
@@ -67,6 +70,9 @@ class AcquisitionObservation:
     # acquisitions matters, so this is anchor-stable: two acquisitions that both declare it are linked
     # by r_k/r_j regardless of which is auto-chosen as the reference. None = unknown.
     relative_response: float | None = None
+    # 1-sigma RELATIVE uncertainty on the measured response (e.g. monitor precision); propagated into
+    # the scale when the response links acquisitions. None/0 = treated as exact.
+    relative_response_rel_sigma: float | None = None
 
     def __post_init__(self):
         if not (self.excitation_kev > 0 and math.isfinite(self.excitation_kev)):
@@ -76,6 +82,10 @@ class AcquisitionObservation:
                 self.relative_response > 0 and math.isfinite(self.relative_response)):
             raise PayloadValidationError(
                 f"relative_response must be finite and > 0 or None; got {self.relative_response!r}.")
+        if self.relative_response_rel_sigma is not None and not (
+                self.relative_response_rel_sigma >= 0 and math.isfinite(self.relative_response_rel_sigma)):
+            raise PayloadValidationError(
+                f"relative_response_rel_sigma must be >= 0 or None; got {self.relative_response_rel_sigma!r}.")
 
 
 @dataclass
@@ -304,38 +314,68 @@ def quantify_joint(observations, elements, *, reference, rules: CompositionRules
         reference_acquisition=ref_label, provenance=prov, diagnostics=diagnostics)
 
 
+def _combine_log(values, rels):
+    """Inverse-variance weighted mean in LOG space. Returns (point, rel_sigma, reduced_chi2) where
+    point = exp(weighted mean of ln), rel_sigma is its 1-sigma relative uncertainty, and reduced_chi2
+    measures how far the inputs scatter beyond their own uncertainty. All anchor/scale invariant:
+    taking reciprocals negates the log residuals, leaving rel_sigma and reduced_chi2 unchanged."""
+    lav, w = [], []
+    for v, rel in zip(values, rels, strict=False):
+        if v <= 0:
+            continue
+        lav.append(math.log(v))
+        sig = rel if (rel and rel > 0) else 1e-6
+        w.append(1.0 / sig ** 2)
+    if not lav:
+        return None, None, 0.0
+    wsum = sum(w)
+    mu = sum(x * wi for x, wi in zip(lav, w, strict=False)) / wsum
+    rel_sigma = math.sqrt(1.0 / wsum)
+    dof = max(len(lav) - 1, 1)
+    red_chi2 = sum(wi * (x - mu) ** 2 for x, wi in zip(lav, w, strict=False)) / dof
+    return math.exp(mu), rel_sigma, red_chi2
+
+
 def _pair_scale(xj, xk):
-    """Scale a[k]/a[j] from the lines shared (detected) by acquisitions j,k, inverse-variance, with a
-    dispersion that flags contradictory overlap. Returns (scale, rel_sigma, n_shared, dispersion)."""
+    """Scale a[k]/a[j] from the lines shared (detected) by acquisitions j,k, combined in log space
+    (anchor-invariant). Returns (scale, rel_sigma, n_shared, dispersion, reduced_chi2)."""
     shared = [s for s in xj if s in xk and xj[s]["x"] > 0 and xk[s]["x"] > 0]
     if not shared:
         return None
-    num, wsum, vals = 0.0, 0.0, []
-    for s in shared:
-        a = xk[s]["x"] / xj[s]["x"]
-        rel = math.sqrt((xj[s]["rel"] or 0) ** 2 + (xk[s]["rel"] or 0) ** 2)
-        w = 1.0 / (rel ** 2) if rel else 1.0
-        num += a * w
-        wsum += w
-        vals.append(a)
-    scale = num / wsum if wsum else sum(vals) / len(vals)
-    rel_formal = (1.0 / math.sqrt(wsum)) / scale if wsum and scale else 0.0
-    disp = (max(vals) / min(vals) - 1.0) if len(vals) > 1 and min(vals) > 0 else 0.0
-    return scale, rel_formal, len(shared), disp
+    a = [xk[s]["x"] / xj[s]["x"] for s in shared]
+    rels = [math.sqrt((xj[s]["rel"] or 0) ** 2 + (xk[s]["rel"] or 0) ** 2) for s in shared]
+    scale, rel_sigma, red_chi2 = _combine_log(a, rels)
+    disp = (max(a) / min(a) - 1.0) if len(a) > 1 and min(a) > 0 else 0.0
+    return scale, rel_sigma, len(shared), disp, red_chi2
 
 
 def _edge(observations, xraw, j, k):
-    """Scale a[k]/a[j] linking acquisitions j,k, or None. A known-response edge (both declare a
-    response) uses r_k/r_j and is anchor-stable; else a shared-line overlap edge. Returns
-    (scale_kj, rel_sigma, basis, dispersion, n_shared)."""
-    rj, rk = observations[j].relative_response, observations[k].relative_response
-    if rj is not None and rk is not None and rj > 0:
-        return (rk / rj, 0.0, "known_response", 0.0, 0)
-    ps = _pair_scale(xraw[j], xraw[k])
-    if ps is None:
+    """Scale a[k]/a[j] linking acquisitions j,k, as a dict, or None. A known-response edge (both
+    declare a response) uses r_k/r_j and is anchor-stable; a shared-line overlap edge is combined in
+    log space. When BOTH are available the measured exposure is used (with its uncertainty) and the
+    overlap-inferred scale is retained and cross-checked (flagged if they disagree significantly)."""
+    oj, ok = observations[j], observations[k]
+    overlap = _pair_scale(xraw[j], xraw[k])              # (scale, rel, n, disp, redchi2) or None
+    if oj.relative_response is not None and ok.relative_response is not None and oj.relative_response > 0:
+        scale = ok.relative_response / oj.relative_response
+        rel = math.sqrt((oj.relative_response_rel_sigma or 0) ** 2 + (ok.relative_response_rel_sigma or 0) ** 2)
+        edge = {"scale": scale, "rel_sigma": rel, "basis": "known_response", "disp": 0.0,
+                "n_shared": 0, "red_chi2": 0.0}
+        if overlap is not None:                          # cross-check measured exposure vs overlap
+            o_scale, o_rel, o_n, o_disp, _rc = overlap
+            edge["overlap_scale"] = o_scale
+            edge["overlap_rel_sigma"] = o_rel
+            d = abs(math.log(o_scale / scale)) if (o_scale > 0 and scale > 0) else 0.0
+            sig = math.sqrt(rel ** 2 + (o_rel or 0) ** 2) or 1e-6
+            edge["known_vs_overlap_sigma"] = round(d / sig, 2)
+            if d > _CONFLICT_Z * sig and d > _CONFLICT_FLOOR:
+                edge["response_cross_check"] = "disagree"
+        return edge
+    if overlap is None:
         return None
-    scale_kj, rel, n_sh, disp = ps
-    return (scale_kj, rel or 0.0, "overlap", disp or 0.0, n_sh)
+    o_scale, o_rel, o_n, o_disp, o_rc = overlap
+    return {"scale": o_scale, "rel_sigma": o_rel or 0.0, "basis": "overlap", "disp": o_disp or 0.0,
+            "n_shared": o_n, "red_chi2": o_rc}
 
 
 def _link_scales(observations, labels, ref_idx, xraw):
@@ -357,19 +397,23 @@ def _link_scales(observations, labels, ref_idx, xraw):
             e = _edge(observations, xraw, j, k)
             if e is None:
                 continue
-            scale_kj, rel_formal, basis, disp, n_sh = e
-            a_k = scales[labels[j]]["scale"] * scale_kj
-            rel_tot = math.sqrt(scales[labels[j]]["rel_sigma"] ** 2 + rel_formal ** 2 + disp ** 2)
+            a_k = scales[labels[j]]["scale"] * e["scale"]
+            rel_tot = math.sqrt(scales[labels[j]]["rel_sigma"] ** 2 + e["rel_sigma"] ** 2)
             entry = {"scale": float(a_k), "rel_sigma": float(rel_tot),
-                     "basis": basis if j == ref_idx else f"{basis}_chain",
+                     "basis": e["basis"] if j == ref_idx else f"{e['basis']}_chain",
                      "linked": True, "path": scales[labels[j]]["path"] + [labels[k]],
                      "linked_via": labels[j]}
-            if basis == "overlap":
-                entry["n_shared_lines"] = n_sh
-                entry["scale_dispersion"] = round(disp, 4)
-                # conflict only if the overlap lines disagree SIGNIFICANTLY beyond their uncertainty
-                if disp > max(_CONFLICT_Z * rel_formal, _CONFLICT_FLOOR):
-                    conflicts[labels[k]] = disp
+            if e["basis"] == "overlap":
+                entry["n_shared_lines"] = e["n_shared"]
+                entry["scale_dispersion"] = round(e["disp"], 4)
+                entry["scale_reduced_chi2"] = round(e["red_chi2"], 3)
+                # conflict: anchor-invariant reduced chi-square significant AND spread material
+                if e["red_chi2"] > _CONFLICT_Z ** 2 and e["disp"] > _CONFLICT_FLOOR:
+                    conflicts[labels[k]] = e["disp"]
+            if e.get("response_cross_check") == "disagree":
+                entry["response_cross_check"] = "disagree"
+                entry["known_vs_overlap_sigma"] = e.get("known_vs_overlap_sigma")
+                conflicts[labels[k]] = e.get("disp", 0.0)
             scales[labels[k]] = entry
             linked_idx.add(k)
             frontier.append(k)
@@ -395,35 +439,29 @@ def _combine(by_sym, xraw, scales, labels, rules, observations, S):
             if not sc["linked"] or not sc["scale"]:
                 seen_unlinked = True
                 continue
-            if sc.get("conflict_dispersion"):
+            if sc.get("conflict_dispersion") or sc.get("response_cross_check") == "disagree":
                 conflicted_link = True
             xref = xraw[j][s]["x"] / sc["scale"]
             rel = math.sqrt((xraw[j][s]["rel"] or 0) ** 2 + (sc["rel_sigma"] or 0) ** 2)
-            var = (rel * xref) ** 2 if rel else (xref ** 2 if xref else 1.0)
-            contribs.append((xref, 1.0 / var if var else 1.0, var))
+            contribs.append((xref, rel))
         if contribs:
-            wsum = sum(w for _x, w, _v in contribs)
-            xhat = sum(x * w for x, w, _v in contribs) / wsum
-            sig = math.sqrt(1.0 / wsum) if wsum else None
-            combined[s] = xhat
             n_acq = len(contribs)
-            # per-element cross-acquisition dispersion: a LARGE disagreement is a genuine conflict
-            # (the acquisitions do not share one composition for this element); a smaller one is not
-            # treated as unreportable but INFLATES the reported uncertainty, so the stated sigma
-            # reflects the disagreement instead of hiding it.
-            xs = [x for x, _w, _v in contribs]
-            disp = (max(xs) / min(xs) - 1.0) if n_acq > 1 and min(xs) > 0 else 0.0
-            rel_formal = (sig / xhat) if (sig is not None and xhat > 0) else None
+            # anchor-invariant log-space combination + reduced chi-square (same test as the scale link)
+            xhat, rel_formal, red_chi2 = _combine_log([x for x, _r in contribs],
+                                                      [r for _x, r in contribs])
+            if xhat is None:
+                continue
+            combined[s] = xhat
+            disp = (max(x for x, _r in contribs) / min(x for x, _r in contribs) - 1.0) \
+                if n_acq > 1 and min(x for x, _r in contribs) > 0 else 0.0
             rel = rel_formal
             if rel is not None and n_acq > 1:
                 rel = math.sqrt(rel ** 2 + disp ** 2)       # fold the disagreement into the uncertainty
             rel_out[s] = rel
-            # conflict only if the per-element disagreement is significant beyond its uncertainty
-            significant = (n_acq > 1 and rel_formal is not None
-                           and disp > max(_CONFLICT_Z * rel_formal, _CONFLICT_FLOOR))
+            significant = (n_acq > 1 and red_chi2 > _CONFLICT_Z ** 2 and disp > _CONFLICT_FLOOR)
             if conflicted_link or significant:
                 status[s] = "conflicted"
-            elif xhat > 0 and rel is not None and (xhat * rel) > 0 and (1.0 / rel) < z:
+            elif xhat > 0 and rel is not None and rel > 0 and (1.0 / rel) < z:
                 status[s] = "identifiable_not_reportable"   # combined evidence below the Currie level
             else:
                 status[s] = "joint" if n_acq >= 2 else "single_acquisition"
