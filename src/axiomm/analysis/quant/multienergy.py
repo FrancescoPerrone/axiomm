@@ -256,6 +256,27 @@ def _solve_joint_log(by_sym, xraw, observations, ref_idx, labels, reference, rul
     lnC = {s: float(u[cidx[s]]) for s in comp_cats}
     combined = {s: math.exp(lnC[s]) for s in comp_cats}
 
+    # acquisitions whose MEASURED response disagrees with the OVERLAP-inferred scale: the cross-energy
+    # scale that places them on the reference is DISPUTED. The disagreement is a property of the scale
+    # (flagged separately), not of the shared elements, so it must not be re-counted as an element
+    # conflict, and cross-energy ratios that cross a disputed link are not reportable (handled by the
+    # caller); within-acquisition ratios, whose scale cancels, are unaffected.
+    ref_resp0 = observations[ref_idx].relative_response
+    disputed = set()
+    for j in comp_acqs:
+        if j == ref_idx or not (observations[j].relative_response and ref_resp0):
+            continue
+        ov = _pair_scale(xraw[ref_idx], xraw[j])
+        if ov is None:
+            continue
+        meas = observations[j].relative_response / ref_resp0
+        meas_rel = math.sqrt((observations[j].relative_response_rel_sigma or 0) ** 2
+                             + (observations[ref_idx].relative_response_rel_sigma or 0) ** 2)
+        d = abs(math.log(ov[0] / meas)) if (ov[0] > 0 and meas > 0) else 0.0
+        sig = math.sqrt(meas_rel ** 2 + (ov[1] or 0) ** 2) or 1e-6
+        if d > _CONFLICT_Z * sig and d > _CONFLICT_FLOOR:
+            disputed.add(j)
+
     # per-element conflict: standardized residuals of an element's line observations (anchor-invariant)
     elem_resid = {s: [] for s in comp_cats}
     for (kind, _j, s), rr, wi in zip(obs_tag, resid, w, strict=False):
@@ -265,9 +286,10 @@ def _solve_joint_log(by_sym, xraw, observations, ref_idx, labels, reference, rul
     conflicted = set()
     for s in comp_cats:
         rs = elem_resid[s]
-        if n_in[s] >= 2 and rs:
+        if n_in[s] >= 2 and rs and not any(s in present[j] for j in disputed):
             # a conflict needs a standardized residual beyond z AND a material spread of the element's
-            # per-acquisition estimates on the common scale (both anchor-invariant).
+            # per-acquisition estimates on the common scale (both anchor-invariant); a disagreement
+            # attributable to a disputed scale (above) is excluded.
             std = max(abs(r) for r in rs)
             lines_x = [xraw[j][s]["x"] / (math.exp(u[aidx[j]]) if j != ref_idx else 1.0)
                        for j in comp_acqs if s in present[j] and xraw[j][s]["x"] > 0]
@@ -325,7 +347,7 @@ def _solve_joint_log(by_sym, xraw, observations, ref_idx, labels, reference, rul
                     sig = math.sqrt(entry.get("measured_response_rel_sigma", 0) ** 2
                                     + (ov[1] or 0) ** 2) or 1e-6
                     entry["known_vs_overlap_sigma"] = round(d / sig, 2)
-                    if d > _CONFLICT_Z * sig and d > _CONFLICT_FLOOR:
+                    if j in disputed:
                         entry["response_cross_check"] = "disagree"
             elif j in adj[ref_idx]:
                 entry["basis"] = "overlap"
@@ -337,7 +359,8 @@ def _solve_joint_log(by_sym, xraw, observations, ref_idx, labels, reference, rul
                                       "linked": False})
     return {"combined": combined, "element_status": status, "acq_scales": scales,
             "cidx": cidx, "cov": cov, "lnC": lnC, "ref_sym": ref_sym, "red_chi2": red_chi2,
-            "ratio_rel": ratio_rel, "conflicted": conflicted, "outside": outside}
+            "ratio_rel": ratio_rel, "conflicted": conflicted, "outside": outside,
+            "disputed": {labels[j] for j in disputed}}
 
 
 def quantify_joint(observations, elements, *, reference, rules: CompositionRules):
@@ -414,7 +437,10 @@ def quantify_joint(observations, elements, *, reference, rules: CompositionRules
         for j in range(len(observations)):
             xj = {}
             for s, m in det[j].items():
-                if s in by_sym and S[j].get(s, 0) > 0:
+                # a line the fit discarded (net <= 0) carries no usable intensity: it cannot place the
+                # element on the shared scale and must not bridge two acquisitions, so it is dropped here
+                # (keeping it out of connectivity, overlap and the WLS alike).
+                if s in by_sym and S[j].get(s, 0) > 0 and m.net > 0:
                     rel = ((m.net_sigma or 0.0) / m.net) if (m.net_sigma and m.net > 0) else None
                     xj[s] = {"x": m.net / S[j][s], "rel": rel}
             xraw.append(xj)
@@ -438,12 +464,34 @@ def quantify_joint(observations, elements, *, reference, rules: CompositionRules
     wt = dict(q.wt_percent_element)
     mol = {s: wt[s] / _AW(s) for s in wt if wt.get(s, 0) > 0}
     reportable = {"joint", "single_acquisition"}
+    # when a cross-energy scale is DISPUTED, a ratio measurable WITHIN one acquisition (its scale
+    # cancels) is still reportable and is taken scale-free from that acquisition's own lines, while a
+    # ratio that must CROSS the disputed link is withheld. Acquisition membership is taken from the
+    # final per-line estimates (x > 0 only — a discarded line does not count).
+    disputed = sol.get("disputed", set())
+    elem_acqs = {}
+    for j in range(len(observations)):
+        for s in xraw[j]:
+            elem_acqs.setdefault(s, []).append(j)
     rstat, rval, rrel = {}, {}, {}
     for r in _RATIOS:
         a, b = r.split("/")
         sa, sb = elem_status.get(a), elem_status.get(b)
         rval[r] = (mol[a] / mol[b]) if (a in mol and mol.get(b, 0) > 0) else None
         rrel[r] = ratio_rel(a, b) if (a in cidx and b in cidx) else None
+        if disputed:
+            within_js = [j for j in range(len(observations)) if a in xraw[j] and b in xraw[j]]
+            if within_js:                       # scale-free within one acquisition (prefer undisputed)
+                j = next((jj for jj in within_js if labels[jj] not in disputed), within_js[0])
+                xa, xb = xraw[j][a]["x"], xraw[j][b]["x"]
+                rval[r] = (xa / _AW(a)) / (xb / _AW(b)) if xb > 0 else None
+                rrel[r] = math.sqrt((xraw[j][a]["rel"] or 0.0) ** 2 + (xraw[j][b]["rel"] or 0.0) ** 2)
+                rstat[r] = "determined" if rval[r] is not None else "indeterminate (not detected)"
+                continue
+            spanning = {labels[j] for j in elem_acqs.get(a, []) + elem_acqs.get(b, [])}
+            if a in elem_acqs and b in elem_acqs and spanning & disputed:
+                rstat[r] = "not_reportable (disputed cross-energy scale)"
+                continue
         if sa in reportable and sb in reportable:
             rstat[r] = "determined"
         elif "conflicted" in (sa, sb):

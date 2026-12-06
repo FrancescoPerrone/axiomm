@@ -371,3 +371,43 @@ def test_quantify_joint_anchor_invariant_under_genuine_anchor_change():
         assert r1.ratio_value[ratio] == pytest.approx(r2.ratio_value[ratio], rel=1e-6)
         assert r1.ratio_rel_sigma[ratio] == pytest.approx(r2.ratio_rel_sigma[ratio], rel=1e-6)
         assert r1.ratio_status[ratio] == r2.ratio_status[ratio]
+
+
+def test_disputed_scale_withholds_cross_ratios_preserves_within():
+    # A declared B/A of 2.0 versus an overlap-inferred 3.0: the disputed cross-energy scale must
+    # WITHHOLD the cross-energy ratios that depend on it (Fe in A, Si in B) while preserving the
+    # within-acquisition ratios, whose scale cancels (Ca/Fe in A; Ca/Si in B).
+    a = _fwd(["Ca", "Fe", "Ti"], 13.55, 1.0)             # 3 cations -> the reference acquisition
+    b = _fwd(["Ca", "Si"], 4.6, 3.0)                     # the Ca overlap implies a_B/a_A = 3.0
+    obsA = AcquisitionObservation(13.55, a, "A", relative_response=1.0, relative_response_rel_sigma=0.02)
+    obsB = AcquisitionObservation(4.6, b, "B", relative_response=2.0, relative_response_rel_sigma=0.02)
+    r = quantify_joint([obsA, obsB], ELS, reference="Ca", rules=RULES)
+    assert r.reference_acquisition == "A"
+    assert r.acquisition_scales["B"].get("response_cross_check") == "disagree"
+    assert any(d.code == "cross_energy_scale_inconsistent" for d in r.diagnostics)
+    # cross-energy ratios depending on the disputed scale are NOT determined
+    assert r.ratio_status["Fe/Si"] != "determined"
+    # within-acquisition ratios survive and recover the truth (scale cancels)
+    truth_cafe = (_ELMF["Ca"] / ATW["Ca"]) / (_ELMF["Fe"] / ATW["Fe"])
+    truth_casi = (_ELMF["Ca"] / ATW["Ca"]) / (_ELMF["Si"] / ATW["Si"])
+    assert r.ratio_status["Ca/Fe"] == "determined"
+    assert r.ratio_value["Ca/Fe"] == pytest.approx(truth_cafe, rel=0.1)
+    assert r.ratio_status["Ca/Si"] == "determined"
+    assert r.ratio_value["Ca/Si"] == pytest.approx(truth_casi, rel=0.1)
+
+
+def test_zero_area_line_does_not_bridge_acquisitions():
+    # A line the fit discarded (net 0) cannot link two acquisitions: B shares only Ca with the
+    # reference, but its Ca is zero, so B is unlinked and its unique Si is cross-indeterminate.
+    a = _fwd(["Ca", "Fe", "Ti"], 13.55, 1.0)             # 3 cations -> the reference acquisition
+    b_full = _fwd(["Ca", "Si"], 4.6, 1.0)
+    bad = tuple(PeakMeasurement(m.label, m.center_kev, 0.0 if m.label == "Ca" else m.net, m.gross,
+                                m.background, m.n_channels, m.in_range, net_sigma=m.net_sigma,
+                                detection="detected")
+                for m in b_full.measurements)
+    obsA = AcquisitionObservation(13.55, a, "A")
+    obsB = AcquisitionObservation(4.6, PeakMeasurementSet(measurements=bad), "B")
+    r = quantify_joint([obsA, obsB], ELS, reference="Ca", rules=RULES)
+    assert r.reference_acquisition == "A"
+    assert r.element_status["Si"] == "cross_indeterminate"
+    assert r.ratio_status["Fe/Si"] != "determined"
