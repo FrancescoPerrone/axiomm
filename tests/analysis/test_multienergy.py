@@ -411,3 +411,32 @@ def test_zero_area_line_does_not_bridge_acquisitions():
     assert r.reference_acquisition == "A"
     assert r.element_status["Si"] == "cross_indeterminate"
     assert r.ratio_status["Fe/Si"] != "determined"
+
+
+def test_disputed_pair_withheld_regardless_of_reference(monkeypatch):
+    # B and C have a DECLARED response ratio of 2 but a Ca-overlap ratio of 3, so their relative scale
+    # is disputed; A is linked by monitor readings only (no overlap with either). Fe (in B) / Si (in C)
+    # must CROSS the disputed B-C link, so it must be WITHHELD no matter which acquisition is chosen as
+    # the reference. The decision depends on the evidence for the ratio, not on the gauge: previously the
+    # dispute was only tested against the reference, so Fe/Si flipped to determined once A was the anchor.
+    import axiomm.analysis.quant.multienergy as me
+    a = _fwd(["Ti"], 8.0, 1.0)                              # monitor-only; shares no line with B or C
+    b = _fwd(["Ca", "Fe"], 13.55, 1.0)                     # Ca overlaps C; Fe unique
+    c = _fwd(["Ca", "Si"], 4.6, 3.0)                       # Ca overlap implies a_C/a_B = 3.0
+    obsA = AcquisitionObservation(8.0, a, "A", relative_response=1.0, relative_response_rel_sigma=0.02)
+    obsB = AcquisitionObservation(13.55, b, "B", relative_response=1.0, relative_response_rel_sigma=0.02)
+    obsC = AcquisitionObservation(4.6, c, "C", relative_response=2.0, relative_response_rel_sigma=0.02)
+    obs = [obsA, obsB, obsC]                                # monitor says a_C/a_B = 2.0, overlap says 3.0
+    truth_cafe = (_ELMF["Ca"] / ATW["Ca"]) / (_ELMF["Fe"] / ATW["Fe"])
+    truth_casi = (_ELMF["Ca"] / ATW["Ca"]) / (_ELMF["Si"] / ATW["Si"])
+    for ref_idx, lab in ((0, "A"), (1, "B"), (2, "C")):
+        monkeypatch.setattr(me, "_choose_reference_acquisition", lambda _o, _r=ref_idx: _r)
+        r = me.quantify_joint(obs, ELS, reference="Ca", rules=RULES)
+        assert r.reference_acquisition == lab, lab
+        assert r.ratio_status["Fe/Si"].startswith("not_reportable"), (lab, r.ratio_status["Fe/Si"])
+        assert any(d.code == "cross_energy_scale_inconsistent" for d in r.diagnostics), lab
+        # within-acquisition ratios (scale cancels) survive and recover the truth under EVERY anchor
+        assert r.ratio_status["Ca/Fe"] == "determined", lab
+        assert r.ratio_value["Ca/Fe"] == pytest.approx(truth_cafe, rel=0.1), lab
+        assert r.ratio_status["Ca/Si"] == "determined", lab
+        assert r.ratio_value["Ca/Si"] == pytest.approx(truth_casi, rel=0.1), lab

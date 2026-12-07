@@ -258,26 +258,38 @@ def _solve_joint_log(by_sym, xraw, observations, ref_idx, labels, reference, rul
     lnC = {s: float(u[cidx[s]]) for s in comp_cats}
     combined = {s: math.exp(lnC[s]) for s in comp_cats}
 
-    # acquisitions whose MEASURED response disagrees with the OVERLAP-inferred scale: the cross-energy
-    # scale that places them on the reference is DISPUTED. The disagreement is a property of the scale
-    # (flagged separately), not of the shared elements, so it must not be re-counted as an element
-    # conflict, and cross-energy ratios that cross a disputed link are not reportable (handled by the
-    # caller); within-acquisition ratios, whose scale cancels, are unaffected.
-    ref_resp0 = observations[ref_idx].relative_response
+    # A relative scale a_k/a_j is DISPUTED when two INDEPENDENT estimates of it disagree: the MONITOR
+    # ratio r_k/r_j (both acquisitions declare a response) and the OVERLAP ratio from the lines j and k
+    # share. We test every such PAIR in the component, not only pairs touching the reference, so the
+    # verdict is a property of the j-k relationship and does NOT depend on which acquisition is the gauge
+    # (previously only ref-incident pairs were tested, so a B-C dispute vanished once A was the anchor
+    # and a cross ratio across it flipped from withheld to determined). Both acquisitions of a disputed
+    # pair are flagged; the disagreement is a scale property (flagged separately), not an element
+    # conflict, so it must not be re-counted as one, and the caller withholds any cross-energy ratio that
+    # must cross a disputed link. Within-acquisition ratios, whose scale cancels, are unaffected.
     disputed = set()
-    for j in comp_acqs:
-        if j == ref_idx or not (observations[j].relative_response and ref_resp0):
-            continue
-        ov = _pair_scale(xraw[ref_idx], xraw[j])
-        if ov is None:
-            continue
-        meas = observations[j].relative_response / ref_resp0
-        meas_rel = math.sqrt((observations[j].relative_response_rel_sigma or 0) ** 2
-                             + (observations[ref_idx].relative_response_rel_sigma or 0) ** 2)
-        d = abs(math.log(ov[0] / meas)) if (ov[0] > 0 and meas > 0) else 0.0
-        sig = math.sqrt(meas_rel ** 2 + (ov[1] or 0) ** 2) or 1e-6
-        if d > _CONFLICT_Z * sig and d > _CONFLICT_FLOOR:
-            disputed.add(j)
+    disputed_pairs = set()
+    dispute_sigma = {}
+    for a_i in range(len(comp_acqs)):
+        for b_i in range(a_i + 1, len(comp_acqs)):
+            j, k = comp_acqs[a_i], comp_acqs[b_i]
+            rj, rk = observations[j].relative_response, observations[k].relative_response
+            if not (rj and rk):
+                continue
+            ov = _pair_scale(xraw[j], xraw[k])                  # overlap estimate of a_k/a_j
+            if ov is None:
+                continue
+            meas = rk / rj                                      # monitor estimate of a_k/a_j
+            meas_rel = math.sqrt((observations[j].relative_response_rel_sigma or 0) ** 2
+                                 + (observations[k].relative_response_rel_sigma or 0) ** 2)
+            d = abs(math.log(ov[0] / meas)) if (ov[0] > 0 and meas > 0) else 0.0
+            sig = math.sqrt(meas_rel ** 2 + (ov[1] or 0) ** 2) or 1e-6
+            if d > _CONFLICT_Z * sig and d > _CONFLICT_FLOOR:
+                disputed.add(j)
+                disputed.add(k)
+                disputed_pairs.add((j, k))
+                dispute_sigma[j] = max(dispute_sigma.get(j, 0.0), d / sig)
+                dispute_sigma[k] = max(dispute_sigma.get(k, 0.0), d / sig)
 
     # per-element conflict: standardized residuals of an element's line observations (anchor-invariant)
     elem_resid = {s: [] for s in comp_cats}
@@ -288,7 +300,7 @@ def _solve_joint_log(by_sym, xraw, observations, ref_idx, labels, reference, rul
     conflicted = set()
     for s in comp_cats:
         rs = elem_resid[s]
-        if n_in[s] >= 2 and rs and not any(s in present[j] for j in disputed):
+        if n_in[s] >= 2 and rs and not any(s in present[j] and s in present[k] for (j, k) in disputed_pairs):
             # a conflict needs a standardized residual beyond z AND a material spread of the element's
             # per-acquisition estimates on the common scale (both anchor-invariant); a disagreement
             # attributable to a disputed scale (above) is excluded.
@@ -350,12 +362,13 @@ def _solve_joint_log(by_sym, xraw, observations, ref_idx, labels, reference, rul
                     sig = math.sqrt(entry.get("measured_response_rel_sigma", 0) ** 2
                                     + (ov[1] or 0) ** 2) or 1e-6
                     entry["known_vs_overlap_sigma"] = round(d / sig, 2)
-                    if j in disputed:
-                        entry["response_cross_check"] = "disagree"
             elif j in adj[ref_idx]:
                 entry["basis"] = "overlap"
             else:
                 entry["basis"] = "overlap_chain"
+            if j in disputed:                       # the dispute may be with ANY partner, not just the ref
+                entry["response_cross_check"] = "disagree"
+                entry.setdefault("known_vs_overlap_sigma", round(dispute_sigma.get(j, 0.0), 2))
         scales[lab] = entry
     for j in range(n_acq):
         scales.setdefault(labels[j], {"scale": None, "rel_sigma": None, "basis": "unlinked",
