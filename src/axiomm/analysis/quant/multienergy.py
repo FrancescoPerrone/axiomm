@@ -103,6 +103,7 @@ class JointQuantResult:
     ratio_status: dict          # "Ca/Fe" -> determined | indeterminate(reason) | not_reportable
     ratio_value: dict           # "Ca/Fe" -> molar cation ratio (or None)
     ratio_rel_sigma: dict       # "Ca/Fe" -> relative 1-sigma on the ratio (or None)
+    ratio_source: dict          # "Ca/Fe" -> acquisition label a within-acq fallback took it from (else absent)
     physics: dict               # requested vs applied (mode, secondary order, ...)
     converged: bool
     n_acquisitions: int
@@ -156,7 +157,7 @@ def _as_joint_result(q, info, reference, label):
         wt_percent_element=wt, wt_percent_oxide=dict(q.wt_percent_oxide), reference_element=reference,
         element_status=status, element_rel_sigma={}, acquisition_scales={
             label: {"scale": 1.0, "rel_sigma": 0.0, "basis": "reference", "linked": True, "path": [label]}},
-        ratio_status=ratios, ratio_value=rval, ratio_rel_sigma={},
+        ratio_status=ratios, ratio_value=rval, ratio_rel_sigma={}, ratio_source={},
         physics={"requested_mode": "matrix_corrected"},     # overwritten by the caller with full detail
         converged=bool(info.get("converged", True)), n_acquisitions=1, reference_acquisition=label,
         provenance=prov, diagnostics=list(getattr(q, "diagnostics", []) or []))
@@ -489,7 +490,11 @@ def quantify_joint(observations, elements, *, reference, rules: CompositionRules
     for j in range(len(observations)):
         for s in xraw[j]:
             elem_acqs.setdefault(s, []).append(j)
-    rstat, rval, rrel = {}, {}, {}
+
+    def _within_rel(j, a, b):
+        return math.sqrt((xraw[j][a]["rel"] or 0.0) ** 2 + (xraw[j][b]["rel"] or 0.0) ** 2)
+
+    rstat, rval, rrel, rsrc = {}, {}, {}, {}
     for r in _RATIOS:
         a, b = r.split("/")
         sa, sb = elem_status.get(a), elem_status.get(b)
@@ -497,12 +502,20 @@ def quantify_joint(observations, elements, *, reference, rules: CompositionRules
         rrel[r] = ratio_rel(a, b) if (a in cidx and b in cidx) else None
         if disputed:
             within_js = [j for j in range(len(observations)) if a in xraw[j] and b in xraw[j]]
-            if within_js:                       # scale-free within one acquisition (prefer undisputed)
-                j = next((jj for jj in within_js if labels[jj] not in disputed), within_js[0])
+            if within_js:
+                # scale-free within one acquisition. When the within-ratio is available in more than
+                # one acquisition, the fallback must be REPRODUCIBLE — never input order (previously
+                # ``within_js[0]``, so reversing the acquisitions flipped a determined ratio whenever
+                # every candidate was itself in the disputed pair). Choose by an evidence rule: prefer
+                # an acquisition whose cross-energy scale is NOT disputed, then the smallest combined
+                # relative uncertainty (best-measured), with a deterministic excitation/label tiebreak.
+                j = min(within_js, key=lambda jj: (labels[jj] in disputed, _within_rel(jj, a, b),
+                                                   observations[jj].excitation_kev, labels[jj]))
                 xa, xb = xraw[j][a]["x"], xraw[j][b]["x"]
                 rval[r] = (xa / _AW(a)) / (xb / _AW(b)) if xb > 0 else None
-                rrel[r] = math.sqrt((xraw[j][a]["rel"] or 0.0) ** 2 + (xraw[j][b]["rel"] or 0.0) ** 2)
+                rrel[r] = _within_rel(j, a, b)
                 rstat[r] = "determined" if rval[r] is not None else "indeterminate (not detected)"
+                rsrc[r] = labels[j]                 # export the acquisition this scale-free ratio came from
                 continue
             spanning = {labels[j] for j in elem_acqs.get(a, []) + elem_acqs.get(b, [])}
             if a in elem_acqs and b in elem_acqs and spanning & disputed:
@@ -534,11 +547,11 @@ def quantify_joint(observations, elements, *, reference, rules: CompositionRules
                 "excitations_kev": [obs.excitation_kev for obs in observations],
                 "acquisition_scales": scales, "element_status": elem_status,
                 "element_rel_sigma": elem_rel, "ratio_status": rstat, "ratio_rel_sigma": rrel,
-                "physics": physics, "converged": bool(delta <= rules.tol)})
+                "ratio_source": rsrc, "physics": physics, "converged": bool(delta <= rules.tol)})
     return JointQuantResult(
         wt_percent_element=wt, wt_percent_oxide=dict(q.wt_percent_oxide), reference_element=reference,
         element_status=elem_status, element_rel_sigma=elem_rel, acquisition_scales=scales,
-        ratio_status=rstat, ratio_value=rval, ratio_rel_sigma=rrel, physics=physics,
+        ratio_status=rstat, ratio_value=rval, ratio_rel_sigma=rrel, ratio_source=rsrc, physics=physics,
         converged=bool(delta <= rules.tol), n_acquisitions=len(observations),
         reference_acquisition=ref_label, provenance=prov, diagnostics=diagnostics)
 

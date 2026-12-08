@@ -440,3 +440,50 @@ def test_disputed_pair_withheld_regardless_of_reference(monkeypatch):
         assert r.ratio_value["Ca/Fe"] == pytest.approx(truth_cafe, rel=0.1), lab
         assert r.ratio_status["Ca/Si"] == "determined", lab
         assert r.ratio_value["Ca/Si"] == pytest.approx(truth_casi, rel=0.1), lab
+
+
+def test_within_acquisition_fallback_is_reproducible_and_exports_source(monkeypatch):
+    # A DISPUTED B-C scale with Ti/Fe measurable WITHIN each acquisition (its scale cancels), but the
+    # two acquisitions disagree on it: B has net Ti/Fe = 20/200, C has 66/600. Holding B as the
+    # reference, the previous fallback took ``within_js[0]`` — the FIRST acquisition in INPUT ORDER —
+    # so reversing the input flipped the determined Ti/Fe (0.100 <-> 0.110). The fallback must instead
+    # pick by a reproducible EVIDENCE rule (smallest combined relative uncertainty, deterministic
+    # excitation/label tiebreak) and EXPORT which acquisition supplied the ratio.
+    import math as _m
+
+    import axiomm.analysis.quant.multienergy as me
+
+    def _acq(label, fe_net, ti_net, resp):
+        # Poisson-like sigma (sqrt of counts): more counts -> smaller relative uncertainty. Both
+        # acquisitions share the SAME excitation so the per-energy sensitivities cancel between them
+        # and the within-ratios differ purely by the injected net ratios.
+        ms = (PeakMeasurement("Fe", REF["Fe"].line_energy_kev, fe_net, fe_net, 0.0, 13, True,
+                              net_sigma=_m.sqrt(fe_net), detection="detected"),
+              PeakMeasurement("Ti", REF["Ti"].line_energy_kev, ti_net, ti_net, 0.0, 13, True,
+                              net_sigma=_m.sqrt(ti_net), detection="detected"))
+        return AcquisitionObservation(13.55, PeakMeasurementSet(measurements=ms), label,
+                                      relative_response=resp, relative_response_rel_sigma=0.02)
+
+    # Monitor says a_C/a_B = 2.0; the overlap (Fe=600/200=3.0, Ti=66/20=3.3) disagrees -> B-C disputed.
+    # C carries ~3x the counts, so its within-ratio is the better-measured evidence.
+    B = _acq("B", 200.0, 20.0, 1.0)
+    C = _acq("C", 600.0, 66.0, 2.0)
+
+    out = {}
+    for order in (("B", "C"), ("C", "B")):
+        obs = [B if o == "B" else C for o in order]
+        b_idx = order.index("B")
+        monkeypatch.setattr(me, "_choose_reference_acquisition", lambda _o, _r=b_idx: _r)
+        r = me.quantify_joint(obs, ELS, reference="Fe", rules=RULES)
+        assert r.reference_acquisition == "B", order
+        assert r.acquisition_scales["C"].get("response_cross_check") == "disagree", order
+        assert r.ratio_status["Ti/Fe"] == "determined", order
+        out[order] = (r.ratio_value["Ti/Fe"], r.ratio_source.get("Ti/Fe"))
+
+    (v_bc, src_bc), (v_cb, src_cb) = out[("B", "C")], out[("C", "B")]
+    # REPRODUCIBLE: identical determined Ti/Fe and identical exported source under input reversal.
+    assert v_bc == pytest.approx(v_cb), (v_bc, v_cb)
+    assert src_bc == src_cb, (src_bc, src_cb)
+    # the evidence rule selects the better-measured acquisition (C: more counts -> smaller rel sigma),
+    # NOT whichever happened to be listed first.
+    assert src_bc == "C", (src_bc, src_cb)
