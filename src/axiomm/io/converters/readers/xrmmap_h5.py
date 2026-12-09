@@ -332,49 +332,16 @@ class XRMMapH5Reader:
                 )
             )
 
-        # Resolve the underlying scalar values via the ladder *before*
-        # touching the HDF5 file, so we can pass the effective
-        # roi_limit_scale into read_roi_table.
         from axiomm.io.converters.readers.hdf5_helpers import (
             compute_roi_scale_from_units,
             raise_if_strict_unresolved,
+            read_energy_calibration_metadata,
             read_environ_table,
             read_roi_table,
             resolve_energy_offset,
             resolve_energy_scale,
             resolve_navigation_scale_calibration,
             resolve_roi_limit_interpretation,
-        )
-
-        energy_scale_resolved = resolve_energy_scale(
-            user_value=self.calibration.energy_scale,
-            preset_value=_LEGACY_PRESET.energy_scale,
-            mode=self.mode,
-        )
-        energy_offset_resolved = resolve_energy_offset(
-            user_value=self.calibration.energy_offset,
-            preset_value=_LEGACY_PRESET.energy_offset,
-            mode=self.mode,
-        )
-        roi_units_resolved = resolve_roi_limit_interpretation(
-            user_units=self.calibration.roi_limit_units,
-            preset_units=_LEGACY_PRESET.roi_limit_units,
-            mode=self.mode,
-        )
-        # Effective scale for the integer→keV multiplication; derived
-        # from the resolved unit token + energy_scale.
-        effective_roi_scale = (
-            compute_roi_scale_from_units(
-                roi_units_resolved.value,
-                energy_scale_resolved.value,
-            )
-            if roi_units_resolved.source is not CalibrationSource.UNKNOWN
-            else None
-        )
-        effective_roi_variant_index = self._effective_scalar(
-            user_value=self.calibration.roi_variant_index,
-            preset_value=_LEGACY_PRESET.roi_variant_index,
-            default=0,
         )
 
         with h5py.File(source_path, "r") as f:
@@ -395,6 +362,61 @@ class XRMMapH5Reader:
                     f"array (xdim, ydim, n_channels)."
                 )
             xdim, ydim, n_channels = data.shape
+
+            # --- native MCA energy calibration (SOURCE_METADATA) ----------
+            # Read the file's own energy calibration first so it can outrank
+            # the legacy preset (but still lose to explicit user config). The
+            # affine energy grid stored with the summed counts is preferred;
+            # the mca_calib slope/offset coefficients are the fallback.
+            (
+                e_scale_md, e_scale_md_note,
+                e_offset_md, e_offset_md_note,
+                energy_md_diag,
+            ) = read_energy_calibration_metadata(
+                f,
+                n_channels=n_channels,
+                energy_grid_path=self.schema.mca_energy_path,
+                slope_path=self.schema.mca_calib_slope_path,
+                offset_path=self.schema.mca_calib_offset_path,
+            )
+            diagnostics.extend(energy_md_diag)
+
+            energy_scale_resolved = resolve_energy_scale(
+                user_value=self.calibration.energy_scale,
+                preset_value=_LEGACY_PRESET.energy_scale,
+                mode=self.mode,
+                metadata_value=e_scale_md,
+                metadata_note=e_scale_md_note,
+            )
+            energy_offset_resolved = resolve_energy_offset(
+                user_value=self.calibration.energy_offset,
+                preset_value=_LEGACY_PRESET.energy_offset,
+                mode=self.mode,
+                metadata_value=e_offset_md,
+                metadata_note=e_offset_md_note,
+            )
+            roi_units_resolved = resolve_roi_limit_interpretation(
+                user_units=self.calibration.roi_limit_units,
+                preset_units=_LEGACY_PRESET.roi_limit_units,
+                mode=self.mode,
+            )
+            # Effective scale for the integer→keV multiplication; derived
+            # from the resolved unit token + energy_scale. channel_index ROI
+            # bounds are then converted with the SAME slope + offset as the
+            # spectral axis (the intercept is added below).
+            effective_roi_scale = (
+                compute_roi_scale_from_units(
+                    roi_units_resolved.value,
+                    energy_scale_resolved.value,
+                )
+                if roi_units_resolved.source is not CalibrationSource.UNKNOWN
+                else None
+            )
+            effective_roi_variant_index = self._effective_scalar(
+                user_value=self.calibration.roi_variant_index,
+                preset_value=_LEGACY_PRESET.roi_variant_index,
+                default=0,
+            )
 
             # Counts come directly from the file.
             classification["observed"].append(

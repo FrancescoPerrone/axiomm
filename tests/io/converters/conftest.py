@@ -103,6 +103,9 @@ def _build_xrmmap_h5(
     include_scalers: bool = False,
     i0: np.ndarray | None = None,
     dtfactor: np.ndarray | None = None,
+    energy_grid: np.ndarray | None = None,
+    mca_slope: float | np.ndarray | None = None,
+    mca_offset: float | np.ndarray | None = None,
     seed: int = 0,
 ) -> Path:
     """Write a synthetic XRM-map HDF5 file at ``path`` and return the path.
@@ -155,6 +158,23 @@ def _build_xrmmap_h5(
                        else np.asarray(dtfactor, dtype=np.float64))
             f.create_dataset("/xrmmap/scalars/I0", data=i0_data)
             f.create_dataset("/xrmmap/mcasum/dtfactor", data=dt_data)
+        # Native MCA energy calibration: the affine energy grid stored with the
+        # summed counts and/or the mca_calib slope/offset coefficients.
+        if energy_grid is not None:
+            f.create_dataset(
+                "/xrmmap/mcasum/energy",
+                data=np.asarray(energy_grid, dtype=np.float64),
+            )
+        if mca_slope is not None:
+            f.create_dataset(
+                "/xrmmap/config/mca_calib/slope",
+                data=np.asarray(mca_slope, dtype=np.float64),
+            )
+        if mca_offset is not None:
+            f.create_dataset(
+                "/xrmmap/config/mca_calib/offset",
+                data=np.asarray(mca_offset, dtype=np.float64),
+            )
 
     return path
 

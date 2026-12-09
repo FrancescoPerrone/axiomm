@@ -24,6 +24,15 @@ def resolve_energy_axis(axis_spec, n_channels: int) -> np.ndarray:
         raise PayloadValidationError(
             "energy axis has no scale; cannot map channels to keV."
         )
+    if not np.isfinite(axis_spec.scale) or axis_spec.scale <= 0:
+        raise PayloadValidationError(
+            f"energy axis scale must be a finite, positive keV/channel increment; "
+            f"got {axis_spec.scale!r}."
+        )
+    if not np.isfinite(axis_spec.offset):
+        raise PayloadValidationError(
+            f"energy axis offset must be finite; got {axis_spec.offset!r}."
+        )
     units = axis_spec.units
     if units not in _KEV_PER_UNIT:
         raise PayloadValidationError(

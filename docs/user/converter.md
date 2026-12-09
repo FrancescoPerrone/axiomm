@@ -216,9 +216,9 @@ scale, the navigation pixel scale, the unit interpretation of ROI
 limits — flows through a **resolution ladder**:
 
 1. **`source_metadata`** — values read directly from the source
-   file's metadata (currently the environ table's beam-size key;
-   the MCA-calibration paths at `/xrmmap/config/mca_calib/*` are
-   on the roadmap).
+   file's metadata: the native MCA energy calibration (the affine
+   `/xrmmap/mcasum/energy` grid, else the `/xrmmap/config/mca_calib/*`
+   slope/offset coefficients) and the environ table's beam-size key.
 2. **`user_config`** — values supplied explicitly via
    `XRMMapH5Calibration(...)` / `HDF5MapCalibration(...)` on the
    reader.
@@ -261,21 +261,35 @@ metadata-derived values.
 The per-channel energy width is the `energy_scale` calibration.
 The energy of MCA channel $i$ is then
 
-$$E_i = E_\text{scale} \cdot i + E_\text{offset},$$
+$$E_i = E_\text{scale} \cdot i + E_\text{offset}.$$
 
-with $E_\text{offset} = 0$ in the legacy preset (audit-confirmed:
-the inherited dataset stores
-`/xrmmap/config/mca_calib/offset = 0` and
-`/xrmmap/mcasum/energy[0] = 0.00`).
+Both $E_\text{scale}$ and $E_\text{offset}$ are resolved through the
+ladder. The `source_metadata` step reads the file's **native MCA
+calibration**: first the affine energy grid stored with the summed
+counts at `/xrmmap/mcasum/energy` (adopted only when it is finite,
+strictly increasing, and uniformly spaced — then $E_\text{scale}$ is
+its step and $E_\text{offset}$ its first value); failing that, the
+`/xrmmap/config/mca_calib/slope` and `/xrmmap/config/mca_calib/offset`
+coefficients. When both are present they are cross-checked and an
+`energy_calibration_conflict` warning fires if they disagree (the
+stored grid wins, since it travels with the summed spectrum). A
+non-affine grid, or a per-detector (length > 1) coefficient, is
+reported as unusable/unsupported and the ladder falls through to the
+preset. Native metadata outranks the legacy preset but still loses to
+an explicit `energy_scale` / `energy_offset`.
 
-The legacy preset value is
+The legacy preset value (the fallback when no user value and no usable
+metadata are present) is
 
-$$E_\text{scale} = \dfrac{40.96\ \mathrm{keV}}{4096\ \mathrm{channels}} = 0.01\ \mathrm{keV/channel},$$
+$$E_\text{scale} = \dfrac{40.96\ \mathrm{keV}}{4096\ \mathrm{channels}} = 0.01\ \mathrm{keV/channel},\quad E_\text{offset} = 0,$$
 
-which the 2026-06-12 metadata audit confirmed against
-`/xrmmap/config/mca_calib/slope = 0.01` per channel and the full
-4096-element `/xrmmap/mcasum/energy` axis spanning
-$0.00 \to 40.95\ \mathrm{keV}$.
+which the 2026-06-12 metadata audit confirmed against the inherited
+APS 13-ID-E dataset's `/xrmmap/config/mca_calib/slope = 0.01`,
+`offset = 0`, and the full 4096-element `/xrmmap/mcasum/energy` axis
+spanning $0.00 \to 40.95\ \mathrm{keV}$. For that dataset the stored
+grid and the preset agree numerically, so results are unchanged; only
+the recorded `source` differs (`source_metadata` rather than
+`legacy_preset`).
 
 Override per-experiment with
 `XRMMapH5Calibration(energy_scale=..., energy_offset=...)`. The offset
@@ -320,21 +334,23 @@ those when present (source-metadata branch of the ladder).
 
 ### Navigation pixel scale: $s_\text{nav}$
 
-Spatial calibration is resolved by the same ladder. In order:
+Spatial calibration is resolved by the same ladder. In order
+(explicit user geometry outranks the file's *nominal* beam size,
+which is not a confirmed raster pitch):
 
-1. The environ-table beam size $b_\text{nominal}$ (parsed from
-   the schema's `beam_size_key`, default
-   `Experiment.Beam_Size__Nominal`) → $s_\text{nav} = b_\text{nominal}$.
-2. The user-supplied direct scale → $s_\text{nav} = \texttt{pixel\_size\_um}$.
-3. The user-supplied total map width → $s_\text{nav} = \texttt{field\_width\_um} \,/\, x_\text{dim}$.
+1. The user-supplied direct scale → $s_\text{nav} = \texttt{pixel\_size\_um}$.
+2. The user-supplied total map width → $s_\text{nav} = \texttt{field\_width\_um} \,/\, x_\text{dim}$.
+3. The environ-table beam size $b_\text{nominal}$ (parsed from the
+   schema's `beam_size_key`, default `Experiment.Beam_Size__Nominal`)
+   → $s_\text{nav} = b_\text{nominal}$, **warned** and **non-strict only**.
 4. The preset legacy fallback (non-strict modes only) → $s_\text{nav} = \texttt{legacy\_field\_width\_um} \,/\, x_\text{dim}$.
 
 So in formula form:
 
 $$s_\text{nav} = \begin{cases}
-b_\text{nominal} & \text{environ beam size present} \\
-\texttt{pixel\_size\_um} & \text{else, user-supplied} \\
+\texttt{pixel\_size\_um} & \text{user-supplied} \\
 \texttt{field\_width\_um} / x_\text{dim} & \text{else, user-supplied} \\
+b_\text{nominal} & \text{else, environ beam size present, mode } \ne \text{strict} \\
 \texttt{legacy\_field\_width\_um} / x_\text{dim} & \text{else, mode } \ne \text{strict}.
 \end{cases}$$
 
@@ -343,13 +359,16 @@ applies to the inherited `ISE_500sqaures_…` files only. The 2026-06-12
 audit confirmed this is **scan-field extent**, not beam size — the
 draft paper's XRF beam is $2 \times 2$ µm.
 
-> ⚠️ **Nominal beam size ≠ scan pitch.** Step 1 uses the environ **beam size**,
-> which is a *nominal spot size*, not necessarily the raster **scan pitch** (pixel
-> spacing). Because it is `SOURCE_METADATA`, it currently **outranks even an
-> explicit `pixel_size_um`** — so to publish a confirmed pitch you must *disable the
-> lookup* with a schema `beam_size_key=None` and then pass `pixel_size_um`. When the
-> beam-size path is taken the reader emits a `navigation_scale_from_nominal_beam_size`
-> warning. Do not publish calibrated scale bars until the pitch is confirmed.
+> ⚠️ **Nominal beam size ≠ scan pitch.** Step 3 uses the environ **beam size**,
+> a *nominal spot size*, not necessarily the raster **scan pitch** (pixel spacing).
+> An explicit `pixel_size_um` / `field_width_um` now **outranks** it, so you no
+> longer need to disable the lookup to honour a confirmed pitch. When the beam-size
+> path *is* taken (no explicit geometry) the reader emits a
+> `navigation_scale_from_nominal_beam_size` warning; do not publish calibrated scale
+> bars until the pitch is confirmed. **Strict mode refuses the nominal beam size**
+> outright (it does not record the raster pitch): a strict conversion must be given
+> an explicit `pixel_size_um` / `field_width_um`, or it raises
+> `CalibrationUnresolvedError` naming `navigation_scale`.
 >
 > **One scale, both axes.** The reader applies a single $s_\text{nav}$ to x *and* y.
 > `field_height_um` is accepted by the calibration dataclass but **not yet used** —
@@ -402,12 +421,14 @@ top-level):
   `inferred`, `unknown`. Stored as a `str` subclass so the value
   serialises to its bare token in manifest JSON.
 * `ConversionMode` — policy switch on the ladder. Four members:
-  `legacy` (current default, allows preset fallback), `generic`
-  (safe public default, no silent preset fallback), `strict` (no
-  inference allowed), `diagnostic` (dry-run report). The `legacy`
-  default stays in force through Chunk 17 and flips to `generic`
-  in Chunk 18 — that single flip is the only breaking change
-  planned for Phase 4.
+  `generic` (**the default**; safe public default, honours preset
+  fallback but loudly, at `warning` severity — never silent, never
+  left unresolved when a preset applies), `legacy` (same fallback at
+  `info` severity, for quiet conversion of the inherited dataset),
+  `strict` (no inference, no preset; requires every required value
+  from user config or source metadata), `diagnostic` (dry-run
+  report). The default flipped from `legacy` to `generic` in Chunk
+  18 — that single flip was the only breaking change in Phase 4.
 * `ResolvedValue(value, source, note=None)` — frozen dataclass
   pairing a value with its provenance.
 

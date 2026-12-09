@@ -15,8 +15,14 @@ XRM-Map samples. The 2026-06-12 metadata audit on
 ``~/Desktop/research/melts/data/Maps-HDF5/`` confirmed the
 beamline identifier as ``"GSECARS, 13-IDE / APS"`` and showed each
 constant has a direct source-metadata equivalent in the HDF5 files
-themselves; the preset preserves backwards-compatibility while
-Chunks 18+ migrate to reading those source paths directly.
+themselves. The readers now read those native source paths directly
+(the affine ``/xrmmap/mcasum/energy`` grid and the
+``/xrmmap/config/mca_calib/*`` coefficients), so for the inherited
+dataset the energy calibration resolves as ``SOURCE_METADATA``; this
+preset is the backwards-compatible fallback for files that lack the
+native metadata. The stored grid and the preset agree numerically for
+the inherited dataset, so results are unchanged — only the recorded
+``source`` differs.
 
 Presets are not the headline UX. **Prefer user-supplied calibration
 via ``calibration=XRMMapH5Calibration(...)``** when working with new
