@@ -496,15 +496,28 @@ _SEVEN = ["Ca/Fe", "Ca/Ti", "Fe/Si", "K/Ca", "Ti/Fe", "Ca/Si", "K/Si"]
 
 
 def test_quantify_joint_default_reports_the_historical_seven():
-    # Omitting `ratios` must be byte-identical to declaring the historical seven explicitly (so the
-    # RM1 benchmark can name them without changing any result), and must report exactly those seven.
+    # Omitting `ratios` reports exactly the historical seven, with the SAME status and value as
+    # declaring them explicitly (so the RM1 benchmark can name them without changing any result).
+    # The only difference is the uncertainty container shape, covered by the legacy-shape test below.
     obs = AcquisitionObservation(13.55, _fwd(["Si", "K", "Ca", "Ti", "Fe"], 13.55, 1.0), "only")
     r_omitted = quantify_joint([obs], ELS, reference="Ca", rules=RULES)
     r_explicit = quantify_joint([obs], ELS, reference="Ca", rules=RULES, ratios=_SEVEN)
     assert set(r_omitted.ratio_status) == set(_SEVEN)
     assert r_omitted.ratio_status == r_explicit.ratio_status
     assert r_omitted.ratio_value == r_explicit.ratio_value
-    assert r_omitted.ratio_rel_sigma == r_explicit.ratio_rel_sigma
+
+
+def test_quantify_joint_single_acquisition_omitted_ratios_preserve_legacy_rel_sigma_shape():
+    # Base-commit compatibility: on a SINGLE acquisition, omitting `ratios` must keep the historical
+    # EMPTY ratio_rel_sigma ({}), not a {ratio: None} dict. Explicitly requesting ratios instead gives
+    # one uncertainty entry per ratio, None where the single-energy path has no covariance.
+    obs = AcquisitionObservation(13.55, _fwd(["Si", "K", "Ca", "Ti", "Fe"], 13.55, 1.0), "only")
+    r_omitted = quantify_joint([obs], ELS, reference="Ca", rules=RULES)
+    assert r_omitted.ratio_rel_sigma == {}                   # legacy shape: empty, not {r: None}
+    assert set(r_omitted.ratio_status) == set(_SEVEN)        # status/value still cover the seven
+    r_explicit = quantify_joint([obs], ELS, reference="Ca", rules=RULES, ratios=_SEVEN)
+    assert set(r_explicit.ratio_rel_sigma) == set(_SEVEN)    # one entry per requested ratio
+    assert all(v is None for v in r_explicit.ratio_rel_sigma.values())
 
 
 def test_quantify_joint_custom_ratios_single_acquisition():

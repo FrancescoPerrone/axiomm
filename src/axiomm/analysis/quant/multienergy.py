@@ -175,23 +175,25 @@ def _choose_reference_acquisition(observations):
     return scored[0][3]
 
 
-def _as_joint_result(q, info, reference, label, ratios=_RATIOS):
+def _as_joint_result(q, info, reference, label, ratios=_RATIOS, *, rel_sigma_per_ratio=False):
     """Wrap a single-energy (QuantResult, info) as a JointQuantResult (N=1 equivalence). ``ratios`` is
-    the resolved list to report (value + status + uncertainty each). The single-energy path carries no
-    ratio covariance, so each requested ratio's uncertainty is reported as None (unavailable)."""
+    the resolved list to report (value + status each). The single-energy path carries no ratio
+    covariance: when ``rel_sigma_per_ratio`` is False (``ratios`` omitted) the result keeps the base
+    commit's EMPTY ``ratio_rel_sigma`` for backward compatibility; when True (``ratios`` explicitly
+    requested) every requested ratio gets an entry, ``None`` where the uncertainty is unavailable."""
     cc = (q.provenance.params.get("composition_correction", {}) if q.provenance else {})
     wt = dict(q.wt_percent_element)
     status = {s: "single_acquisition" for s in wt}
     for x in cc.get("excluded_not_detected", []):
         status[x["symbol"]] = "not_detected"
-    rstat, rval, rrel = {}, {}, {}
+    rstat, rval = {}, {}
     mol = {s: wt[s] / _AW(s) for s in wt if wt.get(s, 0) > 0}
     for r in ratios:
         a, b = r.split("/")
         v = (mol[a] / mol[b]) if a in mol and mol.get(b, 0) > 0 else None
         rval[r] = v
-        rrel[r] = None                                        # single-energy: no ratio covariance
         rstat[r] = "determined" if v is not None else "indeterminate (not detected)"
+    rrel = {r: None for r in ratios} if rel_sigma_per_ratio else {}   # legacy shape when omitted
     prov = AnalysisProvenance(tool="quant", backend="joint_multienergy",
                               params={"n_acquisitions": 1, "reduces_to": "single_energy_corrected",
                                       "composition_correction": cc})
@@ -451,7 +453,8 @@ def quantify_joint(observations, elements, *, reference, rules: CompositionRules
         obs = observations[0]
         q, _k, info = quantify_matrix_corrected(obs.peaks, elements, excitation_kev=obs.excitation_kev,
                                                 reference=reference, rules=rules)
-        res = _as_joint_result(q, info, reference, obs.label or "acq0", ratios=requested)
+        res = _as_joint_result(q, info, reference, obs.label or "acq0", ratios=requested,
+                               rel_sigma_per_ratio=ratios is not None)
         res.physics = {"requested_mode": "matrix_corrected", "secondary_requested": secondary,
                        "secondary_applied": (info.get("secondary_fluorescence", {}) or {}).get("applied", False)
                        if secondary else False, "fluorescence_order": 2 if secondary else 0}
