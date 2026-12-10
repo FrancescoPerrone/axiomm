@@ -155,7 +155,7 @@ class LocalFitConfig:
 
 
 def _fit_window(x, y, center, sig, window_sigma, bin_kev, *, shot_var=None, gross_value=None,
-                extra_var_shapes=None):
+                escape_models=None, escape_cal_rel=0.0):
     """Fit a fixed-centre fixed-sigma Gaussian + local linear background to one window.
 
     Returns ``(net, gross, bg_at_center, net_sigma, scale)``. ``y`` is the (possibly
@@ -167,9 +167,12 @@ def _fit_window(x, y, center, sig, window_sigma, bin_kev, *, shot_var=None, gros
       expectation so subtracting the deterministic escape does not deflate the reported noise.
     * ``gross_value`` — the gross to report (the escape pass preserves the ORIGINAL measured gross,
       not the sum of the signed residual).
-    * ``extra_var_shapes`` — ``[(shape_i, var_area), ...]``: each entry propagates one escape
-      component's area uncertainty (parent area + calibration) through the SAME fit weights, adding
-      ``(w . shape)^2 * var_area`` to Var(amp).
+    * ``escape_models`` — ``[(esc_model_i, parent_rel_i), ...]``: each entry is one subtracted
+      satellite's full counts model and its PARENT's relative counting-noise. The amplitude
+      projections ``p_i = w . esc_model_i`` propagate two uncertainty families through the SAME fit
+      weights: the CALIBRATION error is a single common fraction shared by all these satellites, so
+      their projections are summed BEFORE squaring — ``escape_cal_rel^2 * (sum_i p_i)^2`` — while the
+      parent counting-noise terms stay INDEPENDENT — ``sum_i p_i^2 * parent_rel_i^2``.
     """
     g = np.exp(-0.5 * ((x - center) / sig) ** 2)
     design = np.column_stack([g, (x - center), np.ones_like(x)])
@@ -198,8 +201,15 @@ def _fit_window(x, y, center, sig, window_sigma, bin_kev, *, shot_var=None, gros
     else:
         var_per_channel = np.asarray(shot_var, dtype=float)
     amp_var = float(np.sum(pinv_row ** 2 * var_per_channel))
-    for shape, var_area in (extra_var_shapes or ()):
-        amp_var += float(np.dot(pinv_row, shape)) ** 2 * float(var_area)
+    if escape_models:
+        projections = [float(np.dot(pinv_row, em)) for em, _pr in escape_models]
+        # CALIBRATION error is one common fraction across these satellites -> sum signed
+        # projections, THEN square (fully correlated).
+        coherent = math.fsum(projections)
+        amp_var += float(escape_cal_rel) ** 2 * coherent ** 2
+        # PARENT counting-noise is independent per satellite -> sum squares.
+        for proj, (_em, parent_rel) in zip(projections, escape_models):
+            amp_var += proj ** 2 * float(parent_rel) ** 2
     net_sigma = max(math.sqrt(max(amp_var, 0.0)) * scale, 0.0)
     return net, gross, bg_at_center, net_sigma, scale
 
@@ -321,7 +331,7 @@ class LocalFitMeasurer:
             residual = y_obs.copy()
             esc_counts_in_window = 0.0
             esc_area_total = 0.0
-            extra_var_shapes = []
+            escape_models = []
             applied = []
             for other, ost in fit_state.items():
                 if other == label:
@@ -341,15 +351,15 @@ class LocalFitMeasurer:
                 in_win = esc_area * float(np.sum(shape))
                 if in_win < material_floor:
                     continue                              # immaterial overlap: skip
-                residual = residual - esc_area * shape    # SIGNED residual (no clip)
+                esc_model = esc_area * shape              # this satellite's full counts model
+                residual = residual - esc_model           # SIGNED residual (no clip)
                 esc_counts_in_window += in_win
                 esc_area_total += esc_area
-                # area uncertainty of this satellite: calibration (+) parent counting stat.
-                # d(amp)/d(esc_area) = -(w . shape) with the UNIT shape, so Var(amp) gains
-                # (w . shape)^2 * Var(esc_area); pass the unit shape, variance in area units.
+                # parent counting-noise (independent per satellite); the calibration error is
+                # common to all satellites sharing cfg's escape response and is combined coherently
+                # inside _fit_window (sum of signed projections, then square).
                 parent_rel = (ost["net_sigma"] / parent_net) if (ost["net_sigma"] and parent_net) else 0.0
-                var_area = esc_area ** 2 * (cfg.escape_fraction_rel_sigma ** 2 + parent_rel ** 2)
-                extra_var_shapes.append((shape, var_area))
+                escape_models.append((esc_model, parent_rel))
                 applied.append(f"{other}@{mu_esc:.3f}keV(ratio={ratio:g})")
             if not applied:
                 continue
@@ -357,7 +367,8 @@ class LocalFitMeasurer:
             gross_value = float(np.sum(y_obs))            # preserve the ORIGINAL measured gross
             net, gross, bg_at_center, net_sigma, scale = _fit_window(
                 x, residual, center, sig, cfg.window_sigma, bin_kev,
-                shot_var=shot_var, gross_value=gross_value, extra_var_shapes=extra_var_shapes)
+                shot_var=shot_var, gross_value=gross_value, escape_models=escape_models,
+                escape_cal_rel=cfg.escape_fraction_rel_sigma)
             detection = _grade(net, net_sigma, cfg.detection_z)
             idx = st["index"]
             measurements[idx] = PeakMeasurement(label, center, net, gross, bg_at_center,

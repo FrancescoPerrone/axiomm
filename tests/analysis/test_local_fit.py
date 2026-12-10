@@ -337,6 +337,52 @@ def test_escape_correction_uncertainty_is_calibrated_signed_refit():
     assert 0.6 <= cov <= 0.76
 
 
+def test_escape_correction_two_satellites_sum_shared_calibration_coherently():
+    """Two parents whose escapes both land in the target window share ONE escape-fraction
+    calibration, so their calibration error is fully correlated: the signed fit-weighted
+    contributions are summed BEFORE squaring. A common calibration perturbation applied to BOTH
+    satellites in the forward model is then tracked by the reported net_sigma (an independent
+    sum-of-squares would under-report it)."""
+    gain, nch = 0.01, 1000
+    e = gain * np.arange(nch)
+    tgt, p1, p2 = 4.511, 6.404, 6.300          # escapes at 4.664 and 4.560, both in the Ti window
+    a_t, a_p, fesc, cal = 40000.0, 200000.0, 0.03, 0.3
+
+    def g(cen, area):
+        s = _sigma(cen)
+        return area * np.exp(-0.5 * ((e - cen) / s) ** 2) / (s * math.sqrt(2 * math.pi)) * gain
+
+    base = 3.0 + g(tgt, a_t) + g(p1, a_p) + g(p2, a_p)
+    esc = g(p1 - 1.740, fesc * a_p) + g(p2 - 1.740, fesc * a_p)
+    lines = {"Ti": tgt, "P1": p1, "P2": p2}
+    ax = _Ax(nch, gain, 0.0)
+    cfg = LocalFitConfig(escape_correction=True, escape_fraction=fesc, escape_fraction_rel_sigma=cal)
+    cfg0 = LocalFitConfig(escape_correction=True, escape_fraction=fesc, escape_fraction_rel_sigma=0.0)
+
+    # (a) structural: the shared calibration uncertainty inflates net_sigma above the cal=0 fit
+    clean = np.clip(base + esc, 0.0, None)
+    s_cal = {m.label: m.net_sigma for m in LocalFitMeasurer(cfg).measure(clean, ax, lines).measurements}
+    s_0 = {m.label: m.net_sigma for m in LocalFitMeasurer(cfg0).measure(clean, ax, lines).measurements}
+    assert s_cal["Ti"] > s_0["Ti"]
+
+    # (b) MC: a COMMON fractional calibration error scales BOTH escapes each draw; the reported
+    # net_sigma (coherent sum) must track the observed scatter.
+    rng = np.random.default_rng(777)
+    nets, sigmas = [], []
+    for _ in range(1500):
+        dcal = rng.normal(0.0, cal)
+        y = rng.poisson(np.clip(base + (1.0 + dcal) * esc, 0.0, None)).astype(float)
+        m = {mm.label: mm for mm in LocalFitMeasurer(cfg).measure(y, ax, lines).measurements}
+        nets.append(m["Ti"].net)
+        sigmas.append(m["Ti"].net_sigma)
+    observed = float(np.std(nets))
+    reported = float(np.mean(sigmas))
+    assert abs(reported / observed - 1.0) < 0.15          # coherent sum tracks the correlated scatter
+    nets_a = np.asarray(nets)
+    cov = float(np.mean(np.abs(nets_a - nets_a.mean()) <= np.asarray(sigmas)))
+    assert 0.6 <= cov <= 0.76
+
+
 def test_escape_correction_preserves_original_gross():
     """The corrected measurement reports the ORIGINAL measured gross, not the sum of the signed
     escape-subtracted residual."""
