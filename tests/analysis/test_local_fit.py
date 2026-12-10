@@ -143,6 +143,172 @@ def test_detection_z_must_be_nonnegative():
         LocalFitConfig(detection_z=-1.0)
 
 
+# --- silicon-escape correction (opt-in; default OFF) ------------------------------------------
+
+def _ti_fe_escape_spectrum(a_ti=60000.0, a_fe=300000.0, f_esc=0.02, gain=0.01, nch=1000, clean=True,
+                           seed=7):
+    """Ti Ka (4.511) + Fe Ka (6.404) + the Fe Ka silicon-escape satellite at 6.404-1.740=4.664 keV,
+    which lands inside the Ti Ka fit window and biases the single-Gaussian Ti fit."""
+    e = gain * np.arange(nch)
+    y = 3.0 * np.ones(nch)
+    for cen, area in ((4.511, a_ti), (6.404, a_fe), (6.404 - 1.740, f_esc * a_fe)):
+        s = _sigma(cen)
+        y = y + area * np.exp(-0.5 * ((e - cen) / s) ** 2) / (s * math.sqrt(2 * math.pi)) * gain
+    if clean:
+        return np.clip(y, 0.0, None), gain
+    return np.random.default_rng(seed).poisson(np.clip(y, 0.0, None)).astype(float), gain
+
+
+def test_escape_correction_is_off_by_default_and_opt_in():
+    """With the Fe-escape satellite present, the DEFAULT extractor is unchanged (biased Ti); the
+    correction fires only when escape_correction=True AND escape_fraction>0."""
+    y, gain = _ti_fe_escape_spectrum()
+    lines = {"Ti": 4.511, "Fe": 6.404}
+    ax = _Ax(y.size, gain, 0.0)
+    default = {m.label: m.net for m in LocalFitMeasurer(LocalFitConfig()).measure(y, ax, lines).measurements}
+    off = {m.label: m.net for m in LocalFitMeasurer(
+        LocalFitConfig(escape_correction=False, escape_fraction=0.02)).measure(y, ax, lines).measurements}
+    # correction flag off => identical to default; and enabling with zero fraction is also a no-op
+    zero = {m.label: m.net for m in LocalFitMeasurer(
+        LocalFitConfig(escape_correction=True, escape_fraction=0.0)).measure(y, ax, lines).measurements}
+    assert off["Ti"] == pytest.approx(default["Ti"]) and off["Fe"] == pytest.approx(default["Fe"])
+    assert zero["Ti"] == pytest.approx(default["Ti"])
+
+
+def test_escape_correction_recovers_ti_area_from_fe_escape_bias():
+    """The parent-constrained escape subtraction removes the Fe-escape bias on the Ti line: the
+    corrected net is far closer to the true captured area than the uncorrected net."""
+    a_ti, f = 60000.0, 0.02
+    y, gain = _ti_fe_escape_spectrum(a_ti=a_ti, f_esc=f)
+    lines = {"Ti": 4.511, "Fe": 6.404}
+    ax = _Ax(y.size, gain, 0.0)
+    truth = math.erf(LocalFitConfig().window_sigma / math.sqrt(2.0)) * a_ti   # captured truth
+    uncorrected = {m.label: m.net for m in LocalFitMeasurer(LocalFitConfig()).measure(y, ax, lines).measurements}
+    corrected = {m.label: m.net for m in LocalFitMeasurer(
+        LocalFitConfig(escape_correction=True, escape_fraction=f)).measure(y, ax, lines).measurements}
+    err_unc = abs(uncorrected["Ti"] / truth - 1.0)
+    err_cor = abs(corrected["Ti"] / truth - 1.0)
+    assert err_unc > 0.03                       # the escape biases the uncorrected Ti net (>3%)
+    assert err_cor < 0.01                        # the correction recovers it to <1%
+    assert err_cor < err_unc                     # and is unambiguously better
+
+
+def test_escape_correction_only_touches_lines_with_a_parent_satellite_in_window():
+    """Generality: Fe has no higher line whose escape lands in its window, so the correction
+    leaves Fe untouched; only Ti (which the Fe satellite contaminates) changes."""
+    y, gain = _ti_fe_escape_spectrum()
+    lines = {"Ti": 4.511, "Fe": 6.404}
+    ax = _Ax(y.size, gain, 0.0)
+    default = {m.label: m.net for m in LocalFitMeasurer(LocalFitConfig()).measure(y, ax, lines).measurements}
+    res = LocalFitMeasurer(LocalFitConfig(escape_correction=True, escape_fraction=0.02)).measure(y, ax, lines)
+    corrected = {m.label: m.net for m in res.measurements}
+    assert corrected["Fe"] == pytest.approx(default["Fe"])      # Fe unchanged
+    assert corrected["Ti"] != pytest.approx(default["Ti"])      # Ti corrected
+    assert any(d.code == "escape_correction_applied" for d in res.diagnostics)
+
+
+def test_escape_fraction_uncertainty_propagates_into_corrected_net_sigma():
+    """The configurable detector-response uncertainty inflates the corrected line's net_sigma:
+    a non-zero escape_fraction_rel_sigma yields a larger Ti net_sigma than the zero-uncertainty fit."""
+    y, gain = _ti_fe_escape_spectrum()
+    lines = {"Ti": 4.511, "Fe": 6.404}
+    ax = _Ax(y.size, gain, 0.0)
+    s0 = {m.label: m.net_sigma for m in LocalFitMeasurer(
+        LocalFitConfig(escape_correction=True, escape_fraction=0.02,
+                       escape_fraction_rel_sigma=0.0)).measure(y, ax, lines).measurements}
+    s3 = {m.label: m.net_sigma for m in LocalFitMeasurer(
+        LocalFitConfig(escape_correction=True, escape_fraction=0.02,
+                       escape_fraction_rel_sigma=0.3)).measure(y, ax, lines).measurements}
+    assert s3["Ti"] > s0["Ti"] * 1.5            # response uncertainty dominates the Ti budget here
+    assert s3["Fe"] == pytest.approx(s0["Fe"])  # Fe (uncorrected) uncertainty unchanged
+
+
+def test_escape_config_validation():
+    for bad in ({"escape_fraction": 1.0}, {"escape_fraction": -0.1},
+                {"escape_fraction_rel_sigma": -0.5}, {"escape_line_kev": 0.0},
+                {"escape_ratio_fn": 3.0}):
+        with pytest.raises(PayloadValidationError):
+            LocalFitConfig(**bad)
+
+
+def _parent_target_escape_spectrum(target_kev, parent_kev, a_target=50000.0, a_parent=300000.0,
+                                   f_esc=0.02, escape_line=1.740, gain=0.01, nch=1000, clean=True,
+                                   seed=11):
+    """A GENERIC target + parent pair: the parent's silicon-escape satellite at
+    parent_kev-escape_line lands inside the target's fit window and biases the target fit."""
+    e = gain * np.arange(nch)
+    y = 3.0 * np.ones(nch)
+    for cen, area in ((target_kev, a_target), (parent_kev, a_parent),
+                      (parent_kev - escape_line, f_esc * a_parent)):
+        s = _sigma(cen)
+        y = y + area * np.exp(-0.5 * ((e - cen) / s) ** 2) / (s * math.sqrt(2 * math.pi)) * gain
+    if clean:
+        return np.clip(y, 0.0, None), gain
+    return np.random.default_rng(seed).poisson(np.clip(y, 0.0, None)).astype(float), gain
+
+
+def test_escape_correction_generalises_to_a_different_parent_target_pair():
+    """Same code path, a DIFFERENT pair: a Cr-like parent (5.415 keV) whose escape at
+    5.415-1.740=3.675 keV lands in a Ca-like target window (3.690 keV). No element identity is
+    used — the correction is driven by energy overlap alone."""
+    target, parent, f = 3.690, 5.415, 0.02
+    y, gain = _parent_target_escape_spectrum(target_kev=target, parent_kev=parent, a_target=50000.0,
+                                             f_esc=f)
+    lines = {"Ca": target, "Cr": parent}
+    ax = _Ax(y.size, gain, 0.0)
+    truth = math.erf(LocalFitConfig().window_sigma / math.sqrt(2.0)) * 50000.0
+    unc = {m.label: m.net for m in LocalFitMeasurer(LocalFitConfig()).measure(y, ax, lines).measurements}
+    cor = {m.label: m.net for m in LocalFitMeasurer(
+        LocalFitConfig(escape_correction=True, escape_fraction=f)).measure(y, ax, lines).measurements}
+    assert abs(unc["Ca"] / truth - 1.0) > 0.03        # parent escape biases the target
+    assert abs(cor["Ca"] / truth - 1.0) < 0.01        # correction recovers it
+    assert cor["Cr"] == pytest.approx(unc["Cr"])      # the parent (no satellite in its window) is untouched
+
+
+def test_escape_ratio_fn_is_energy_dependent_and_overrides_constant():
+    """A calibrated escape_ratio_fn is evaluated at the PARENT's photon energy and overrides the
+    constant escape_fraction; a function returning a nonphysical ratio is rejected at use."""
+    y, gain = _ti_fe_escape_spectrum(a_ti=60000.0, f_esc=0.02)
+    lines = {"Ti": 4.511, "Fe": 6.404}
+    ax = _Ax(y.size, gain, 0.0)
+    truth = math.erf(LocalFitConfig().window_sigma / math.sqrt(2.0)) * 60000.0
+    seen = []
+
+    def resp(ep):                      # calibrated response: returns 0.02 at the Fe Ka energy
+        seen.append(ep)
+        return 0.02
+
+    cor = {m.label: m.net for m in LocalFitMeasurer(
+        LocalFitConfig(escape_correction=True, escape_fraction=0.0,   # constant off; fn must drive it
+                       escape_ratio_fn=resp)).measure(y, ax, lines).measurements}
+    assert any(abs(ep - 6.404) < 1e-6 for ep in seen)    # evaluated at the parent energy
+    assert abs(cor["Ti"] / truth - 1.0) < 0.01           # same recovery as the constant case
+    # a nonphysical calibrated ratio is rejected when applied
+    bad = LocalFitMeasurer(LocalFitConfig(escape_correction=True, escape_ratio_fn=lambda ep: 1.5))
+    with pytest.raises(PayloadValidationError):
+        bad.measure(y, ax, lines)
+
+
+def test_escape_interference_ratio_reported_and_marked_unavailable():
+    """The applied-correction diagnostic reports a generic interference ratio
+    (escape_area/target_area); when the target has no supporting area it is 'unavailable'."""
+    # (a) a normal target: interference ratio is a finite number in the diagnostic
+    y, gain = _ti_fe_escape_spectrum(a_ti=60000.0, f_esc=0.02)
+    ax = _Ax(y.size, gain, 0.0)
+    res = LocalFitMeasurer(LocalFitConfig(escape_correction=True, escape_fraction=0.02)).measure(
+        y, ax, {"Ti": 4.511, "Fe": 6.404})
+    diag = next(d for d in res.diagnostics if d.code == "escape_correction_applied" and "Ti" in d.message)
+    assert "interference_ratio" in diag.message and "unavailable" not in diag.message
+    # (b) a phantom target with NO real line, only the Fe escape in its window -> after subtraction
+    #     the target area cannot support a ratio -> 'unavailable'
+    y2, _g = _ti_fe_escape_spectrum(a_ti=0.0, f_esc=0.02)   # no Ti line, Fe + its escape only
+    res2 = LocalFitMeasurer(LocalFitConfig(escape_correction=True, escape_fraction=0.02)).measure(
+        y2, ax, {"Ti": 4.511, "Fe": 6.404})
+    diag2 = next((d for d in res2.diagnostics
+                  if d.code == "escape_correction_applied" and "Ti" in d.message), None)
+    assert diag2 is not None and "interference_ratio(escape_area/target_area)=unavailable" in diag2.message
+
+
 def _multiline_spectrum(noise, fano, gain=0.01, nch=1000, seed=5):
     """Strong lines across 1.7-8.6 keV with a KNOWN resolution sigma(E)=sqrt(noise^2+fano*eps*E)."""
     e = gain * np.arange(nch)

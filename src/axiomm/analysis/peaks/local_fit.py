@@ -16,11 +16,24 @@ is a leading term in its residual error (it is a *semi-quantitative accuracy* pa
 The Gaussian width is a detector-resolution model ``sigma(E) = sqrt(noise^2 + fano*eps*E)``
 with ``eps`` the Si electron-hole pair energy (keV). Its parameters are configuration, not
 baked constants.
+
+Silicon escape peaks (opt-in). A photon absorbed in the Si detector can lose a Si Ka
+fluorescence photon (1.740 keV) that escapes, so a fraction of a parent line at energy E is
+recorded at ``E - escape_line_kev``. For Fe Ka (6.404 keV) that satellite falls at 4.664 keV,
+inside the Ti Ka fit window, where the single-Gaussian + local-linear model mis-attributes it
+and biases the fitted Ti amplitude. When ``escape_correction`` is enabled, a second pass
+subtracts, from each line's fit window, an escape component CONSTRAINED by the already-measured
+parent line (amplitude = ``escape_fraction`` x the parent's own fitted area), then re-fits.
+The escape fraction is a configurable detector response; its relative uncertainty
+(``escape_fraction_rel_sigma``) propagates into the corrected line's ``net_sigma``. The
+correction is OFF by default, so the shipped extractor is unchanged until a real detector
+escape response is established.
 """
 
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
@@ -31,6 +44,7 @@ from axiomm.analysis.peaks.energy import resolve_energy_axis
 from axiomm.analysis.peaks.models import PeakMeasurement, PeakMeasurementSet
 
 _EPS_SI_KEV = 3.85e-3  # mean energy per electron-hole pair in Si (keV)
+_SI_KA_KEV = 1.740     # Si Ka fluorescence energy: the default detector escape offset
 
 
 def _grade(net: float, net_sigma: float, z: float) -> str:
@@ -49,6 +63,17 @@ class LocalFitConfig:
     ``noise_kev`` and ``fano`` set ``sigma(E) = sqrt(noise^2 + fano*eps*E)``; ``window_sigma``
     is the half-window in units of sigma(E). Defaults are typical silicon-drift-detector
     values and are adjustable (parameter autonomy).
+
+    Silicon-escape correction (all OFF by default): when ``escape_correction`` is True, each
+    line's window is corrected for the escape satellites of the OTHER measured lines before the
+    net is reported. The escape area of a parent line is predicted from the parent's own measured
+    area times the detector's **escape-to-parent area ratio at the parent's photon energy**:
+    ``escape_ratio_fn(parent_energy_kev)`` when a calibrated energy-dependent response is supplied,
+    else the constant ``escape_fraction``. ``escape_fraction_rel_sigma`` is the response's relative
+    1-sigma uncertainty (folded into the corrected ``net_sigma``), and ``escape_line_kev`` the
+    detector fluorescence energy subtracted from a parent line's energy to place its escape
+    satellite (Si Ka = 1.740 keV). Defaults carry NO element names or fitted coupling — the
+    detector response is supplied by the caller.
     """
 
     noise_kev: float = 0.05
@@ -62,6 +87,23 @@ class LocalFitConfig:
     #: screened together a larger value guards against multiplicity. The grade NEVER edits the
     #: reported net — it only qualifies the evidence.
     detection_z: float = 3.0
+    #: Opt-in silicon-escape correction (see class docstring). Default OFF: the shipped
+    #: extractor is unchanged until a real detector escape response is established.
+    escape_correction: bool = False
+    #: Constant escape-to-parent AREA ratio (fraction of a parent line that appears at its escape
+    #: energy), used when ``escape_ratio_fn`` is None. Configurable detector response; only applied
+    #: when ``escape_correction`` is True. Default 0.0 carries no coupling.
+    escape_fraction: float = 0.0
+    #: Optional calibrated, energy-dependent escape-to-parent area ratio: ``f(parent_energy_kev) ->
+    #: ratio in [0, 1)``. When supplied it OVERRIDES ``escape_fraction`` and is evaluated at each
+    #: parent line's photon energy — the detector's calibrated response.
+    escape_ratio_fn: Callable[[float], float] | None = None
+    #: Relative 1-sigma uncertainty on the escape ratio; propagated into the corrected net's
+    #: ``net_sigma`` (combined with the parent line's own relative uncertainty).
+    escape_fraction_rel_sigma: float = 0.0
+    #: Detector fluorescence energy (keV) subtracted from a parent line to place its escape
+    #: satellite. Si Ka = 1.740 keV for a silicon detector.
+    escape_line_kev: float = _SI_KA_KEV
 
     def __post_init__(self) -> None:
         if self.noise_kev < 0:
@@ -74,9 +116,69 @@ class LocalFitConfig:
             raise PayloadValidationError(f"window_sigma must be > 0; got {self.window_sigma!r}.")
         if self.detection_z < 0:
             raise PayloadValidationError(f"detection_z must be >= 0; got {self.detection_z!r}.")
+        if not 0.0 <= self.escape_fraction < 1.0:
+            raise PayloadValidationError(
+                f"escape_fraction must be in [0, 1); got {self.escape_fraction!r}.")
+        if self.escape_ratio_fn is not None and not callable(self.escape_ratio_fn):
+            raise PayloadValidationError(
+                f"escape_ratio_fn must be callable or None; got {self.escape_ratio_fn!r}.")
+        if self.escape_fraction_rel_sigma < 0:
+            raise PayloadValidationError(
+                f"escape_fraction_rel_sigma must be >= 0; got {self.escape_fraction_rel_sigma!r}.")
+        if self.escape_line_kev <= 0:
+            raise PayloadValidationError(
+                f"escape_line_kev must be > 0; got {self.escape_line_kev!r}.")
 
     def sigma(self, e_kev: float) -> float:
         return math.sqrt(self.noise_kev ** 2 + self.fano * self.eps_kev * max(e_kev, 0.1))
+
+    def escape_ratio(self, parent_energy_kev: float) -> float:
+        """Escape-to-parent area ratio at a parent's photon energy: the calibrated response
+        ``escape_ratio_fn`` when supplied, else the constant ``escape_fraction``. The result must
+        be a physical fraction in [0, 1)."""
+        ratio = (self.escape_ratio_fn(parent_energy_kev) if self.escape_ratio_fn is not None
+                 else self.escape_fraction)
+        ratio = float(ratio)
+        if not (math.isfinite(ratio) and 0.0 <= ratio < 1.0):
+            raise PayloadValidationError(
+                f"escape ratio at {parent_energy_kev} keV must be finite in [0, 1); got {ratio!r}.")
+        return ratio
+
+    def _escape_active(self) -> bool:
+        return self.escape_correction and (self.escape_ratio_fn is not None or self.escape_fraction > 0.0)
+
+
+def _fit_window(x, y, center, sig, window_sigma, bin_kev):
+    """Fit a fixed-centre fixed-sigma Gaussian + local linear background to one window.
+
+    Returns ``(net, gross, bg_at_center, net_sigma)`` using the SAME estimator and
+    counting-statistics propagation the backend has always used. ``y`` is the (optionally
+    escape-corrected) counts over the window ``x``.
+    """
+    g = np.exp(-0.5 * ((x - center) / sig) ** 2)
+    design = np.column_stack([g, (x - center), np.ones_like(x)])
+    coef, *_ = np.linalg.lstsq(design, y, rcond=None)
+    amp = float(coef[0])
+    # reported per-channel background at the centre (informational; the net comes from amp).
+    # The local linear fit's offset can dip slightly below zero; clamp for the >=0 field.
+    bg_at_center = max(float(coef[2]), 0.0)
+    # Integrate the fitted Gaussian over the SAME +/-window_sigma window (not to infinity):
+    # this captures a constant fraction erf(window_sigma/sqrt2) of the line for EVERY energy,
+    # so cation ratios are unbiased, and the net stays <= the windowed gross (coherent).
+    frac = math.erf(window_sigma / math.sqrt(2.0))
+    scale = sig * math.sqrt(2.0 * math.pi) * frac / bin_kev
+    net_raw = amp * scale
+    net = max(net_raw, 0.0)
+    gross = float(np.sum(y))
+    net = min(net, gross)                      # guard coherence against noise edge cases
+    # Counting-statistics uncertainty on the amplitude: Var(amp) = sum_i w_i^2 Var(y_i) for
+    # the (unweighted) linear estimator w = first row of pinv(design), with Poisson per-channel
+    # variance Var(y_i) ~ max(model_i, 1). net_sigma scales amp's sigma by the same factor.
+    pinv_row = np.linalg.pinv(design)[0]
+    model = design @ coef
+    amp_var = float(np.sum(pinv_row ** 2 * np.maximum(model, 1.0)))
+    net_sigma = max(math.sqrt(max(amp_var, 0.0)) * scale, 0.0)
+    return net, gross, bg_at_center, net_sigma, scale
 
 
 class LocalFitMeasurer:
@@ -101,6 +203,8 @@ class LocalFitMeasurer:
         bin_kev = bin_kev if bin_kev > 0 else 1.0
         measurements: list[PeakMeasurement] = []
         diagnostics: list[Diagnostic] = []
+        # retained per-line fit state for the optional escape pass (keyed by label)
+        fit_state: dict[str, dict] = {}
 
         for label, raw_center in line_energies.items():
             center = float(raw_center)
@@ -130,43 +234,113 @@ class LocalFitMeasurer:
 
             x = energy[mask]
             y = spec[mask]
-            g = np.exp(-0.5 * ((x - center) / sig) ** 2)
-            design = np.column_stack([g, (x - center), np.ones_like(x)])
-            coef, *_ = np.linalg.lstsq(design, y, rcond=None)
-            amp = float(coef[0])
-            # reported per-channel background at the centre (informational; the net comes from amp).
-            # The local linear fit's offset can dip slightly below zero; clamp for the >=0 field.
-            bg_at_center = max(float(coef[2]), 0.0)
-            # Integrate the fitted Gaussian over the SAME +/-window_sigma window (not to infinity):
-            # this captures a constant fraction erf(window_sigma/sqrt2) of the line for EVERY energy,
-            # so cation ratios are unbiased, and the net stays <= the windowed gross (coherent).
-            frac = math.erf(cfg.window_sigma / math.sqrt(2.0))
-            scale = sig * math.sqrt(2.0 * math.pi) * frac / bin_kev
-            net_raw = amp * scale
-            net = max(net_raw, 0.0)
-            gross = float(np.sum(y))
-            net = min(net, gross)                      # guard coherence against noise edge cases
-            # Counting-statistics uncertainty on the amplitude: Var(amp) = sum_i w_i^2 Var(y_i) for
-            # the (unweighted) linear estimator w = first row of pinv(design), with Poisson per-channel
-            # variance Var(y_i) ~ max(model_i, 1). net_sigma scales amp's sigma by the same factor.
-            pinv_row = np.linalg.pinv(design)[0]
-            model = design @ coef
-            amp_var = float(np.sum(pinv_row ** 2 * np.maximum(model, 1.0)))
-            net_sigma = max(math.sqrt(max(amp_var, 0.0)) * scale, 0.0)
+            net, gross, bg_at_center, net_sigma, scale = _fit_window(
+                x, y, center, sig, cfg.window_sigma, bin_kev)
             detection = _grade(net, net_sigma, cfg.detection_z)
             measurements.append(PeakMeasurement(label, center, net, gross, bg_at_center, n_peak, True,
                                                 net_sigma=net_sigma, detection=detection))
+            fit_state[label] = {"index": len(measurements) - 1, "center": center, "sig": sig,
+                                "mask": mask, "x": x, "scale": scale, "net": net,
+                                "net_sigma": net_sigma, "n_peak": n_peak}
+
+        if cfg._escape_active():
+            self._apply_escape_correction(spec, energy, bin_kev, cfg, measurements,
+                                          fit_state, diagnostics)
 
         provenance = AnalysisProvenance(
             tool="peaks", backend=self.name,
             params={"noise_kev": cfg.noise_kev, "fano": cfg.fano, "eps_kev": cfg.eps_kev,
                     "window_sigma": cfg.window_sigma, "detection_z": cfg.detection_z,
+                    "escape_correction": cfg.escape_correction,
+                    "escape_ratio": ("calibrated_fn" if cfg.escape_ratio_fn is not None
+                                     else cfg.escape_fraction),
+                    "escape_fraction_rel_sigma": cfg.escape_fraction_rel_sigma,
+                    "escape_line_kev": cfg.escape_line_kev,
                     "detection_criterion": "Currie critical level: net >= detection_z * net_sigma "
                     "(counting statistics) => detected; a smaller positive net => below_detection "
                     "(upper limit); net <= 0 => measured_zero",
-                    "model": "fixed-centre fixed-sigma gaussian + local linear background"})
+                    "model": "fixed-centre fixed-sigma gaussian + local linear background"
+                    + (" + parent-constrained Si-escape subtraction" if cfg.escape_correction else "")})
         return PeakMeasurementSet(measurements=tuple(measurements), provenance=provenance,
                                   diagnostics=diagnostics)
+
+    def _apply_escape_correction(self, spec, energy, bin_kev, cfg, measurements, fit_state,
+                                 diagnostics) -> None:
+        """Second pass: for every configured target line, subtract the escape satellites of the
+        OTHER measured lines whose satellite falls in the target's fit window, then re-fit. Each
+        satellite's area is predicted from the parent line's own fitted area times the detector's
+        escape-to-parent ratio AT THE PARENT'S ENERGY (``cfg.escape_ratio``). The response's
+        relative uncertainty is combined with the parent's and propagated into the corrected
+        net_sigma. A generic interference ratio (predicted escape area / target line area, same
+        full-area convention) is reported per target, marked unavailable when the target area
+        cannot support it. No element identity is used anywhere — the logic is by energy only.
+        """
+        frac = math.erf(cfg.window_sigma / math.sqrt(2.0))
+
+        def full_area(net: float) -> float:
+            return net / frac if frac > 0 else net
+
+        for label, st in fit_state.items():
+            center, sig = st["center"], st["sig"]
+            mask, x = st["mask"], st["x"]
+            # escape satellites of every OTHER positive line that fall inside this target's window
+            parents = []
+            for other, ost in fit_state.items():
+                if other == label:
+                    continue
+                parent_net = ost["net"]
+                if parent_net <= 0.0:
+                    continue
+                mu_esc = ost["center"] - cfg.escape_line_kev
+                if not (x[0] <= mu_esc <= x[-1]):
+                    continue
+                parents.append((other, ost, mu_esc, parent_net))
+            if not parents:
+                continue
+
+            y = spec[mask].astype(float).copy()
+            esc_counts_in_window = 0.0
+            esc_area_total = 0.0
+            esc_var_counts = 0.0
+            applied = []
+            for other, ost, mu_esc, parent_net in parents:
+                sig_esc = cfg.sigma(mu_esc)
+                ratio = cfg.escape_ratio(ost["center"])      # calibrated response at the PARENT energy
+                esc_area = ratio * full_area(parent_net)     # predicted full escape area
+                # render the escape satellite as counts/channel (same convention as the spectrum)
+                esc_model = esc_area * np.exp(-0.5 * ((x - mu_esc) / sig_esc) ** 2) \
+                    / (sig_esc * math.sqrt(2.0 * math.pi)) * bin_kev
+                y = y - esc_model
+                in_win = float(np.sum(esc_model))
+                esc_counts_in_window += in_win
+                esc_area_total += esc_area
+                # relative uncertainty of this satellite: detector response (+) parent counting stat
+                parent_rel = (ost["net_sigma"] / parent_net) if (ost["net_sigma"] and parent_net) else 0.0
+                rel = math.sqrt(cfg.escape_fraction_rel_sigma ** 2 + parent_rel ** 2)
+                esc_var_counts += (in_win * rel) ** 2
+                applied.append(f"{other}@{mu_esc:.3f}keV(ratio={ratio:g})")
+
+            y = np.clip(y, 0.0, None)
+            net, gross, bg_at_center, net_sigma_stat, scale = _fit_window(
+                x, y, center, sig, cfg.window_sigma, bin_kev)
+            # fold the escape-subtraction uncertainty (dominated by the detector response) into
+            # the corrected net_sigma, in quadrature with the counting-statistics term.
+            net_sigma = math.sqrt(net_sigma_stat ** 2 + esc_var_counts)
+            detection = _grade(net, net_sigma, cfg.detection_z)
+            idx = st["index"]
+            measurements[idx] = PeakMeasurement(label, center, net, gross, bg_at_center,
+                                                st["n_peak"], True, net_sigma=net_sigma,
+                                                detection=detection)
+            # generic interference ratio: predicted escape area / target line area (same full-area
+            # convention), UNAVAILABLE when the corrected target area cannot support it.
+            target_area = full_area(net)
+            interference = (esc_area_total / target_area) if target_area > 0 else None
+            interf_str = f"{interference:.4f}" if interference is not None else "unavailable"
+            diagnostics.append(Diagnostic(
+                "info", "escape_correction_applied",
+                f"line {label!r}: subtracted Si-escape satellites of {', '.join(applied)} "
+                f"({esc_counts_in_window:.1f} counts); net {st['net']:.1f} -> {net:.1f}; "
+                f"interference_ratio(escape_area/target_area)={interf_str}."))
 
 
 __all__ = ["LocalFitConfig", "LocalFitMeasurer"]
