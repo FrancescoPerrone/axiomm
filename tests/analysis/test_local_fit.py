@@ -309,6 +309,76 @@ def test_escape_interference_ratio_reported_and_marked_unavailable():
     assert diag2 is not None and "interference_ratio(escape_area/target_area)=unavailable" in diag2.message
 
 
+def test_escape_correction_uncertainty_is_calibrated_signed_refit():
+    """REGRESSION for the uncertainty repair. Target 3.690 keV (1,000 counts) sits under a Cr-like
+    parent's escape (parent 5.415 keV, 300,000 counts, ratio 0.02 -> 6,000-count satellite at
+    3.675 keV). Over 1,500 Poisson draws the reported net_sigma must track the observed scatter of
+    the corrected net (~128), NOT the deflated ~54 the clipped-residual + subtracted-model variance
+    used to report. The signed refit uses the ORIGINAL count expectation for shot noise."""
+    lam, gain = _parent_target_escape_spectrum(target_kev=3.690, parent_kev=5.415, a_target=1000.0,
+                                               a_parent=300000.0, f_esc=0.02, clean=True)
+    ax = _Ax(lam.size, gain, 0.0)
+    cfg = LocalFitConfig(escape_correction=True, escape_fraction=0.02)
+    rng = np.random.default_rng(211)
+    nets, sigmas = [], []
+    for _ in range(1500):
+        y = rng.poisson(lam).astype(float)
+        m = {mm.label: mm for mm in LocalFitMeasurer(cfg).measure(y, ax, {"Ca": 3.690, "Cr": 5.415}).measurements}
+        nets.append(m["Ca"].net)
+        sigmas.append(m["Ca"].net_sigma)
+    observed = float(np.std(nets))
+    reported = float(np.mean(sigmas))
+    assert observed > 100.0                                   # the scatter the estimator actually has
+    assert reported > 100.0                                   # NOT the deflated ~54
+    assert abs(reported / observed - 1.0) < 0.15              # reported tracks observed (~129 vs ~128)
+    # 1-sigma coverage of the known mean is near the Gaussian ideal
+    nets_a = np.asarray(nets)
+    cov = float(np.mean(np.abs(nets_a - nets_a.mean()) <= np.asarray(sigmas)))
+    assert 0.6 <= cov <= 0.76
+
+
+def test_escape_correction_preserves_original_gross():
+    """The corrected measurement reports the ORIGINAL measured gross, not the sum of the signed
+    escape-subtracted residual."""
+    y, gain = _ti_fe_escape_spectrum(a_ti=60000.0, f_esc=0.02)
+    ax = _Ax(y.size, gain, 0.0)
+    unc = {m.label: m for m in LocalFitMeasurer(LocalFitConfig()).measure(y, ax, {"Ti": 4.511, "Fe": 6.404}).measurements}
+    cor = {m.label: m for m in LocalFitMeasurer(
+        LocalFitConfig(escape_correction=True, escape_fraction=0.02)).measure(
+        y, ax, {"Ti": 4.511, "Fe": 6.404}).measurements}
+    assert cor["Ti"].gross == pytest.approx(unc["Ti"].gross)   # original gross preserved
+    assert cor["Ti"].net != pytest.approx(unc["Ti"].net)       # but the net is corrected
+
+
+def test_escape_correction_includes_material_satellite_centre_just_outside_window():
+    """A strong parent whose escape CENTRE is just outside the target window but whose tail reaches
+    materially into it is still corrected (overlap, not centre-in-window, is the criterion)."""
+    # target 3.690 (window upper edge ~3.850); parent 5.590 -> escape at 3.850 ... use 5.610 so the
+    # escape centre 3.870 sits just OUTSIDE the window, tail reaching in.
+    y, gain = _parent_target_escape_spectrum(target_kev=3.690, parent_kev=5.610, a_target=3000.0,
+                                             a_parent=400000.0, f_esc=0.02)
+    ax = _Ax(y.size, gain, 0.0)
+    res = LocalFitMeasurer(LocalFitConfig(escape_correction=True, escape_fraction=0.02)).measure(
+        y, ax, {"Ca": 3.690, "Zn": 5.610})
+    applied = [d for d in res.diagnostics if d.code == "escape_correction_applied" and "Ca" in d.message]
+    assert applied, "a material just-outside satellite should be corrected"
+
+
+def test_escape_correction_skips_immaterial_satellite():
+    """A weak parent whose escape tail is negligible against a strong target's counting noise is NOT
+    subtracted: the target net is left exactly as the default extractor measured it."""
+    y, gain = _parent_target_escape_spectrum(target_kev=3.690, parent_kev=5.610, a_target=80000.0,
+                                             a_parent=500.0, f_esc=0.02)
+    ax = _Ax(y.size, gain, 0.0)
+    default = {m.label: m.net for m in LocalFitMeasurer(LocalFitConfig()).measure(
+        y, ax, {"Ca": 3.690, "Zn": 5.610}).measurements}
+    res = LocalFitMeasurer(LocalFitConfig(escape_correction=True, escape_fraction=0.02)).measure(
+        y, ax, {"Ca": 3.690, "Zn": 5.610})
+    corrected = {m.label: m.net for m in res.measurements}
+    assert not any(d.code == "escape_correction_applied" and "Ca" in d.message for d in res.diagnostics)
+    assert corrected["Ca"] == pytest.approx(default["Ca"])
+
+
 def _multiline_spectrum(noise, fano, gain=0.01, nch=1000, seed=5):
     """Strong lines across 1.7-8.6 keV with a KNOWN resolution sigma(E)=sqrt(noise^2+fano*eps*E)."""
     e = gain * np.arange(nch)

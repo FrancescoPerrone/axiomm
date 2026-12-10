@@ -45,6 +45,12 @@ from axiomm.analysis.peaks.models import PeakMeasurement, PeakMeasurementSet
 
 _EPS_SI_KEV = 3.85e-3  # mean energy per electron-hole pair in Si (keV)
 _SI_KA_KEV = 1.740     # Si Ka fluorescence energy: the default detector escape offset
+#: A satellite is subtracted only when its predicted in-window counts are material against the
+#: window's counting noise: in_window >= _ESCAPE_MATERIAL_SIGMA * sqrt(sum of per-channel counts).
+#: This lets a satellite whose centre is just OUTSIDE the target window still be corrected when its
+#: tail reaches materially into the window, and skips negligible tails. Counts-dependent by design
+#: (a small escape matters at high dose, is swamped at low dose).
+_ESCAPE_MATERIAL_SIGMA = 0.5
 
 
 def _grade(net: float, net_sigma: float, z: float) -> str:
@@ -148,12 +154,22 @@ class LocalFitConfig:
         return self.escape_correction and (self.escape_ratio_fn is not None or self.escape_fraction > 0.0)
 
 
-def _fit_window(x, y, center, sig, window_sigma, bin_kev):
+def _fit_window(x, y, center, sig, window_sigma, bin_kev, *, shot_var=None, gross_value=None,
+                extra_var_shapes=None):
     """Fit a fixed-centre fixed-sigma Gaussian + local linear background to one window.
 
-    Returns ``(net, gross, bg_at_center, net_sigma)`` using the SAME estimator and
-    counting-statistics propagation the backend has always used. ``y`` is the (optionally
-    escape-corrected) counts over the window ``x``.
+    Returns ``(net, gross, bg_at_center, net_sigma, scale)``. ``y`` is the (possibly
+    escape-subtracted, SIGNED) counts over the window ``x``. The optional hooks are used only by
+    the escape pass and leave the default path byte-identical:
+
+    * ``shot_var`` — per-channel Poisson variance to use for the shot-noise term. The default
+      (``None``) uses ``max(model_i, 1)`` as always; the escape pass passes the ORIGINAL count
+      expectation so subtracting the deterministic escape does not deflate the reported noise.
+    * ``gross_value`` — the gross to report (the escape pass preserves the ORIGINAL measured gross,
+      not the sum of the signed residual).
+    * ``extra_var_shapes`` — ``[(shape_i, var_area), ...]``: each entry propagates one escape
+      component's area uncertainty (parent area + calibration) through the SAME fit weights, adding
+      ``(w . shape)^2 * var_area`` to Var(amp).
     """
     g = np.exp(-0.5 * ((x - center) / sig) ** 2)
     design = np.column_stack([g, (x - center), np.ones_like(x)])
@@ -169,14 +185,21 @@ def _fit_window(x, y, center, sig, window_sigma, bin_kev):
     scale = sig * math.sqrt(2.0 * math.pi) * frac / bin_kev
     net_raw = amp * scale
     net = max(net_raw, 0.0)
-    gross = float(np.sum(y))
+    gross = float(np.sum(y)) if gross_value is None else float(gross_value)
     net = min(net, gross)                      # guard coherence against noise edge cases
     # Counting-statistics uncertainty on the amplitude: Var(amp) = sum_i w_i^2 Var(y_i) for
     # the (unweighted) linear estimator w = first row of pinv(design), with Poisson per-channel
-    # variance Var(y_i) ~ max(model_i, 1). net_sigma scales amp's sigma by the same factor.
+    # variance Var(y_i). The default uses max(model_i, 1); the escape pass supplies the original
+    # count expectation (shot_var). net_sigma scales amp's sigma by the same factor.
     pinv_row = np.linalg.pinv(design)[0]
-    model = design @ coef
-    amp_var = float(np.sum(pinv_row ** 2 * np.maximum(model, 1.0)))
+    if shot_var is None:
+        model = design @ coef
+        var_per_channel = np.maximum(model, 1.0)
+    else:
+        var_per_channel = np.asarray(shot_var, dtype=float)
+    amp_var = float(np.sum(pinv_row ** 2 * var_per_channel))
+    for shape, var_area in (extra_var_shapes or ()):
+        amp_var += float(np.dot(pinv_row, shape)) ** 2 * float(var_area)
     net_sigma = max(math.sqrt(max(amp_var, 0.0)) * scale, 0.0)
     return net, gross, bg_at_center, net_sigma, scale
 
@@ -267,13 +290,18 @@ class LocalFitMeasurer:
     def _apply_escape_correction(self, spec, energy, bin_kev, cfg, measurements, fit_state,
                                  diagnostics) -> None:
         """Second pass: for every configured target line, subtract the escape satellites of the
-        OTHER measured lines whose satellite falls in the target's fit window, then re-fit. Each
-        satellite's area is predicted from the parent line's own fitted area times the detector's
-        escape-to-parent ratio AT THE PARENT'S ENERGY (``cfg.escape_ratio``). The response's
-        relative uncertainty is combined with the parent's and propagated into the corrected
-        net_sigma. A generic interference ratio (predicted escape area / target line area, same
-        full-area convention) is reported per target, marked unavailable when the target area
-        cannot support it. No element identity is used anywhere — the logic is by energy only.
+        OTHER measured lines whose satellite materially overlaps the target's fit window, then
+        RE-FIT THE SIGNED RESIDUAL (no clipping). Each satellite's area is predicted from the
+        parent line's own fitted area times the detector's escape-to-parent ratio AT THE PARENT'S
+        ENERGY (``cfg.escape_ratio``).
+
+        Uncertainty (repaired): the shot-noise term uses the ORIGINAL count expectation (the
+        pre-subtraction window counts) so subtracting the deterministic escape does not deflate the
+        reported noise; the parent-area and calibration uncertainties are propagated through the
+        SAME target fit weights (one ``(w . shape)^2 * var_area`` term per satellite). The ORIGINAL
+        measured gross is preserved. A generic interference ratio (predicted escape area / target
+        line area, same full-area convention) is reported per target, marked unavailable when the
+        corrected target is below detection or cannot support it. No element identity is used.
         """
         frac = math.erf(cfg.window_sigma / math.sqrt(2.0))
 
@@ -283,8 +311,18 @@ class LocalFitMeasurer:
         for label, st in fit_state.items():
             center, sig = st["center"], st["sig"]
             mask, x = st["mask"], st["x"]
-            # escape satellites of every OTHER positive line that fall inside this target's window
-            parents = []
+            y_obs = spec[mask].astype(float)              # ORIGINAL window counts (never mutated)
+            shot_var = np.maximum(y_obs, 1.0)             # shot noise from the original count expectation
+            window_shot = float(np.sum(shot_var))
+            material_floor = _ESCAPE_MATERIAL_SIGMA * math.sqrt(window_shot)
+
+            # escape satellites of every OTHER positive line whose satellite materially overlaps
+            # this target's window (centre inside, OR just outside with a material tail reaching in).
+            residual = y_obs.copy()
+            esc_counts_in_window = 0.0
+            esc_area_total = 0.0
+            extra_var_shapes = []
+            applied = []
             for other, ost in fit_state.items():
                 if other == label:
                     continue
@@ -292,49 +330,44 @@ class LocalFitMeasurer:
                 if parent_net <= 0.0:
                     continue
                 mu_esc = ost["center"] - cfg.escape_line_kev
-                if not (x[0] <= mu_esc <= x[-1]):
-                    continue
-                parents.append((other, ost, mu_esc, parent_net))
-            if not parents:
-                continue
-
-            y = spec[mask].astype(float).copy()
-            esc_counts_in_window = 0.0
-            esc_area_total = 0.0
-            esc_var_counts = 0.0
-            applied = []
-            for other, ost, mu_esc, parent_net in parents:
                 sig_esc = cfg.sigma(mu_esc)
-                ratio = cfg.escape_ratio(ost["center"])      # calibrated response at the PARENT energy
-                esc_area = ratio * full_area(parent_net)     # predicted full escape area
-                # render the escape satellite as counts/channel (same convention as the spectrum)
-                esc_model = esc_area * np.exp(-0.5 * ((x - mu_esc) / sig_esc) ** 2) \
-                    / (sig_esc * math.sqrt(2.0 * math.pi)) * bin_kev
-                y = y - esc_model
-                in_win = float(np.sum(esc_model))
+                halfwin = cfg.window_sigma * sig_esc
+                if not (x[0] - halfwin <= mu_esc <= x[-1] + halfwin):
+                    continue                              # no overlap with the target window at all
+                shape = np.exp(-0.5 * ((x - mu_esc) / sig_esc) ** 2) \
+                    / (sig_esc * math.sqrt(2.0 * math.pi)) * bin_kev   # counts/channel per unit area
+                ratio = cfg.escape_ratio(ost["center"])   # calibrated response at the PARENT energy
+                esc_area = ratio * full_area(parent_net)  # predicted full escape area
+                in_win = esc_area * float(np.sum(shape))
+                if in_win < material_floor:
+                    continue                              # immaterial overlap: skip
+                residual = residual - esc_area * shape    # SIGNED residual (no clip)
                 esc_counts_in_window += in_win
                 esc_area_total += esc_area
-                # relative uncertainty of this satellite: detector response (+) parent counting stat
+                # area uncertainty of this satellite: calibration (+) parent counting stat.
+                # d(amp)/d(esc_area) = -(w . shape) with the UNIT shape, so Var(amp) gains
+                # (w . shape)^2 * Var(esc_area); pass the unit shape, variance in area units.
                 parent_rel = (ost["net_sigma"] / parent_net) if (ost["net_sigma"] and parent_net) else 0.0
-                rel = math.sqrt(cfg.escape_fraction_rel_sigma ** 2 + parent_rel ** 2)
-                esc_var_counts += (in_win * rel) ** 2
+                var_area = esc_area ** 2 * (cfg.escape_fraction_rel_sigma ** 2 + parent_rel ** 2)
+                extra_var_shapes.append((shape, var_area))
                 applied.append(f"{other}@{mu_esc:.3f}keV(ratio={ratio:g})")
+            if not applied:
+                continue
 
-            y = np.clip(y, 0.0, None)
-            net, gross, bg_at_center, net_sigma_stat, scale = _fit_window(
-                x, y, center, sig, cfg.window_sigma, bin_kev)
-            # fold the escape-subtraction uncertainty (dominated by the detector response) into
-            # the corrected net_sigma, in quadrature with the counting-statistics term.
-            net_sigma = math.sqrt(net_sigma_stat ** 2 + esc_var_counts)
+            gross_value = float(np.sum(y_obs))            # preserve the ORIGINAL measured gross
+            net, gross, bg_at_center, net_sigma, scale = _fit_window(
+                x, residual, center, sig, cfg.window_sigma, bin_kev,
+                shot_var=shot_var, gross_value=gross_value, extra_var_shapes=extra_var_shapes)
             detection = _grade(net, net_sigma, cfg.detection_z)
             idx = st["index"]
             measurements[idx] = PeakMeasurement(label, center, net, gross, bg_at_center,
                                                 st["n_peak"], True, net_sigma=net_sigma,
                                                 detection=detection)
             # generic interference ratio: predicted escape area / target line area (same full-area
-            # convention), UNAVAILABLE when the corrected target area cannot support it.
+            # convention), UNAVAILABLE when the corrected target is below detection.
             target_area = full_area(net)
-            interference = (esc_area_total / target_area) if target_area > 0 else None
+            interference = ((esc_area_total / target_area)
+                            if (detection == "detected" and target_area > 0) else None)
             interf_str = f"{interference:.4f}" if interference is not None else "unavailable"
             diagnostics.append(Diagnostic(
                 "info", "escape_correction_applied",
