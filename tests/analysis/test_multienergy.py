@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import pytest
 
+from axiomm.analysis.errors import PayloadValidationError
 from axiomm.analysis.mineralogy.reference import ElementRef
 from axiomm.analysis.peaks.models import PeakMeasurement, PeakMeasurementSet
 
@@ -487,3 +488,89 @@ def test_within_acquisition_fallback_is_reproducible_and_exports_source(monkeypa
     # the evidence rule selects the better-measured acquisition (C: more counts -> smaller rel sigma),
     # NOT whichever happened to be listed first.
     assert src_bc == "C", (src_bc, src_cb)
+
+
+# --- configurable reported ratios (public quantify_joint `ratios=` option) ---------------------
+
+_SEVEN = ["Ca/Fe", "Ca/Ti", "Fe/Si", "K/Ca", "Ti/Fe", "Ca/Si", "K/Si"]
+
+
+def test_quantify_joint_default_reports_the_historical_seven():
+    # Omitting `ratios` reports exactly the historical seven, with the SAME status and value as
+    # declaring them explicitly (so the RM1 benchmark can name them without changing any result).
+    # The only difference is the uncertainty container shape, covered by the legacy-shape test below.
+    obs = AcquisitionObservation(13.55, _fwd(["Si", "K", "Ca", "Ti", "Fe"], 13.55, 1.0), "only")
+    r_omitted = quantify_joint([obs], ELS, reference="Ca", rules=RULES)
+    r_explicit = quantify_joint([obs], ELS, reference="Ca", rules=RULES, ratios=_SEVEN)
+    assert set(r_omitted.ratio_status) == set(_SEVEN)
+    assert r_omitted.ratio_status == r_explicit.ratio_status
+    assert r_omitted.ratio_value == r_explicit.ratio_value
+
+
+def test_quantify_joint_single_acquisition_omitted_ratios_preserve_legacy_rel_sigma_shape():
+    # Base-commit compatibility: on a SINGLE acquisition, omitting `ratios` must keep the historical
+    # EMPTY ratio_rel_sigma ({}), not a {ratio: None} dict. Explicitly requesting ratios instead gives
+    # one uncertainty entry per ratio, None where the single-energy path has no covariance.
+    obs = AcquisitionObservation(13.55, _fwd(["Si", "K", "Ca", "Ti", "Fe"], 13.55, 1.0), "only")
+    r_omitted = quantify_joint([obs], ELS, reference="Ca", rules=RULES)
+    assert r_omitted.ratio_rel_sigma == {}                   # legacy shape: empty, not {r: None}
+    assert set(r_omitted.ratio_status) == set(_SEVEN)        # status/value still cover the seven
+    r_explicit = quantify_joint([obs], ELS, reference="Ca", rules=RULES, ratios=_SEVEN)
+    assert set(r_explicit.ratio_rel_sigma) == set(_SEVEN)    # one entry per requested ratio
+    assert all(v is None for v in r_explicit.ratio_rel_sigma.values())
+
+
+def test_quantify_joint_custom_ratios_single_acquisition():
+    # N=1 (single-acquisition path). A ratio OUTSIDE the RM1 panel (Fe/Ca, the reciprocal of a panel
+    # entry) is computed with value + status; a requested ratio whose element is absent (Mn) must be
+    # kept VISIBLE as unavailable, never dropped. Each requested ratio carries all three fields.
+    obs = AcquisitionObservation(13.55, _fwd(["Si", "K", "Ca", "Ti", "Fe"], 13.55, 1.0), "only")
+    r = quantify_joint([obs], ELS, reference="Ca", rules=RULES, ratios=["Fe/Ca", "Mn/Fe"])
+    assert set(r.ratio_status) == {"Fe/Ca", "Mn/Fe"}
+    assert set(r.ratio_value) == {"Fe/Ca", "Mn/Fe"}
+    assert set(r.ratio_rel_sigma) == {"Fe/Ca", "Mn/Fe"}        # uncertainty present for each
+    # outside-panel ratio determined and correct
+    assert r.ratio_status["Fe/Ca"] == "determined"
+    truth_feca = (_ELMF["Fe"] / ATW["Fe"]) / (_ELMF["Ca"] / ATW["Ca"])
+    assert r.ratio_value["Fe/Ca"] == pytest.approx(truth_feca, rel=0.1)
+    assert r.ratio_rel_sigma["Fe/Ca"] is None                 # single-energy: no ratio covariance
+    # requested-but-unavailable ratio is kept visible with its reason
+    assert r.ratio_value["Mn/Fe"] is None
+    assert "indeterminate" in r.ratio_status["Mn/Fe"]
+    # a custom list REPLACES the default seven
+    assert "Ca/Fe" not in r.ratio_status
+
+
+def test_quantify_joint_custom_ratios_joint_withholds_disputed():
+    # N>=2 (joint path). A disputed cross-energy scale must WITHHOLD a requested ratio that depends on
+    # it (Fe in A / Si in B) while an outside-panel ratio whose elements share one acquisition (Ti/Ca,
+    # scale-free within A) is still determined; an absent element (Mn) stays visible.
+    a = _fwd(["Ca", "Fe", "Ti"], 13.55, 1.0)             # reference acquisition (3 cations)
+    b = _fwd(["Ca", "Si"], 4.6, 3.0)                     # Ca overlap implies a_B/a_A = 3.0
+    obsA = AcquisitionObservation(13.55, a, "A", relative_response=1.0, relative_response_rel_sigma=0.02)
+    obsB = AcquisitionObservation(4.6, b, "B", relative_response=2.0, relative_response_rel_sigma=0.02)
+    r = quantify_joint([obsA, obsB], ELS, reference="Ca", rules=RULES, ratios=["Fe/Si", "Ti/Ca", "Mn/Fe"])
+    assert set(r.ratio_status) == {"Fe/Si", "Ti/Ca", "Mn/Fe"}
+    # the withheld cross-energy ratio is kept visible with its reason
+    assert r.ratio_status["Fe/Si"].startswith("not_reportable")
+    assert r.ratio_status["Fe/Si"] != "determined"
+    # outside-panel ratio determined via the scale-free within-acquisition path
+    assert r.ratio_status["Ti/Ca"] == "determined"
+    truth_tica = (_ELMF["Ti"] / ATW["Ti"]) / (_ELMF["Ca"] / ATW["Ca"])
+    assert r.ratio_value["Ti/Ca"] == pytest.approx(truth_tica, rel=0.1)
+    # absent element kept visible, not dropped
+    assert "Mn/Fe" in r.ratio_status and r.ratio_value["Mn/Fe"] is None
+    assert "Ca/Fe" not in r.ratio_status
+
+
+def test_quantify_joint_ratios_are_normalised_and_deduped():
+    obs = AcquisitionObservation(13.55, _fwd(["Si", "K", "Ca", "Ti", "Fe"], 13.55, 1.0), "only")
+    r = quantify_joint([obs], ELS, reference="Ca", rules=RULES, ratios=[" Fe / Ca ", "Fe/Ca"])
+    assert list(r.ratio_status) == ["Fe/Ca"]                  # whitespace stripped, duplicate dropped
+
+
+def test_quantify_joint_rejects_malformed_ratios():
+    obs = AcquisitionObservation(13.55, _fwd(["Si", "K", "Ca", "Ti", "Fe"], 13.55, 1.0), "only")
+    for bad in (["FeSi"], ["Fe/"], ["Fe/Si/Ca"], ["Fe/Xx"], [""], "Fe/Si", []):
+        with pytest.raises(PayloadValidationError):
+            quantify_joint([obs], ELS, reference="Ca", rules=RULES, ratios=bad)

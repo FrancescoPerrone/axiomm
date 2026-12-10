@@ -48,7 +48,46 @@ from axiomm.analysis.quant.matrix_correction import (
 )
 from axiomm.analysis.quant.models import KFactorSet
 
+#: The default molar cation ratios reported when a caller does not pass ``ratios`` to
+#: :func:`quantify_joint`. Kept for backward compatibility (the historical seven); callers who want a
+#: different set pass their own list and the RM1 benchmark now declares these seven explicitly.
 _RATIOS = ["Ca/Fe", "Ca/Ti", "Fe/Si", "K/Ca", "Ti/Fe", "Ca/Si", "K/Si"]
+
+
+def _resolve_ratios(ratios, xl):
+    """Validate and normalise a requested ratio list. ``None`` -> the default seven. Each entry must
+    be a string ``'A/B'`` naming two REAL element symbols (an element absent from the sample is kept
+    and simply reported as unavailable; a symbol xraylib does not recognise is a typo and rejected).
+    Whitespace is stripped and duplicates are dropped, preserving order."""
+    if ratios is None:
+        return list(_RATIOS)
+    if isinstance(ratios, str) or not hasattr(ratios, "__iter__"):
+        raise PayloadValidationError(
+            f"ratios must be a sequence of 'A/B' strings or None; got {ratios!r}.")
+    out: list[str] = []
+    for r in ratios:
+        if not isinstance(r, str) or r.count("/") != 1:
+            raise PayloadValidationError(
+                f"each ratio must be a string 'A/B' with exactly one '/'; got {r!r}.")
+        a, b = (part.strip() for part in r.split("/"))
+        if not a or not b:
+            raise PayloadValidationError(f"ratio {r!r} must name two elements as 'A/B'.")
+        for sym in (a, b):
+            try:
+                z = xl.SymbolToAtomicNumber(sym)
+            except (ValueError, RuntimeError):
+                z = 0                                         # xraylib rejects unknown symbols
+            if z <= 0:
+                raise PayloadValidationError(
+                    f"ratio {r!r} names an unknown element symbol {sym!r}.")
+        norm = f"{a}/{b}"
+        if norm not in out:
+            out.append(norm)
+    if not out:
+        raise PayloadValidationError("ratios must contain at least one 'A/B' ratio.")
+    return out
+
+
 # a disagreement is a CONFLICT only when it is statistically SIGNIFICANT and MATERIAL. Significance is
 # measured by the reduced chi-square of the per-line (log-)scale estimates about their weighted mean,
 # which is ANCHOR-INVARIANT (ln(1/a) residuals equal -ln(a) residuals); a conflict needs reduced
@@ -136,20 +175,25 @@ def _choose_reference_acquisition(observations):
     return scored[0][3]
 
 
-def _as_joint_result(q, info, reference, label):
-    """Wrap a single-energy (QuantResult, info) as a JointQuantResult (N=1 equivalence)."""
+def _as_joint_result(q, info, reference, label, ratios=_RATIOS, *, rel_sigma_per_ratio=False):
+    """Wrap a single-energy (QuantResult, info) as a JointQuantResult (N=1 equivalence). ``ratios`` is
+    the resolved list to report (value + status each). The single-energy path carries no ratio
+    covariance: when ``rel_sigma_per_ratio`` is False (``ratios`` omitted) the result keeps the base
+    commit's EMPTY ``ratio_rel_sigma`` for backward compatibility; when True (``ratios`` explicitly
+    requested) every requested ratio gets an entry, ``None`` where the uncertainty is unavailable."""
     cc = (q.provenance.params.get("composition_correction", {}) if q.provenance else {})
     wt = dict(q.wt_percent_element)
     status = {s: "single_acquisition" for s in wt}
     for x in cc.get("excluded_not_detected", []):
         status[x["symbol"]] = "not_detected"
-    ratios, rval = {}, {}
+    rstat, rval = {}, {}
     mol = {s: wt[s] / _AW(s) for s in wt if wt.get(s, 0) > 0}
-    for r in _RATIOS:
+    for r in ratios:
         a, b = r.split("/")
         v = (mol[a] / mol[b]) if a in mol and mol.get(b, 0) > 0 else None
         rval[r] = v
-        ratios[r] = "determined" if v is not None else "indeterminate (not detected)"
+        rstat[r] = "determined" if v is not None else "indeterminate (not detected)"
+    rrel = {r: None for r in ratios} if rel_sigma_per_ratio else {}   # legacy shape when omitted
     prov = AnalysisProvenance(tool="quant", backend="joint_multienergy",
                               params={"n_acquisitions": 1, "reduces_to": "single_energy_corrected",
                                       "composition_correction": cc})
@@ -157,7 +201,7 @@ def _as_joint_result(q, info, reference, label):
         wt_percent_element=wt, wt_percent_oxide=dict(q.wt_percent_oxide), reference_element=reference,
         element_status=status, element_rel_sigma={}, acquisition_scales={
             label: {"scale": 1.0, "rel_sigma": 0.0, "basis": "reference", "linked": True, "path": [label]}},
-        ratio_status=ratios, ratio_value=rval, ratio_rel_sigma={}, ratio_source={},
+        ratio_status=rstat, ratio_value=rval, ratio_rel_sigma=rrel, ratio_source={},
         physics={"requested_mode": "matrix_corrected"},     # overwritten by the caller with full detail
         converged=bool(info.get("converged", True)), n_acquisitions=1, reference_acquisition=label,
         provenance=prov, diagnostics=list(getattr(q, "diagnostics", []) or []))
@@ -380,13 +424,21 @@ def _solve_joint_log(by_sym, xraw, observations, ref_idx, labels, reference, rul
             "disputed": {labels[j] for j in disputed}}
 
 
-def quantify_joint(observations, elements, *, reference, rules: CompositionRules):
-    """Infer one shared composition from N acquisitions. See the module docstring."""
+def quantify_joint(observations, elements, *, reference, rules: CompositionRules, ratios=None):
+    """Infer one shared composition from N acquisitions. See the module docstring.
+
+    ``ratios`` selects which molar cation ratios to report, as a sequence of ``'A/B'`` strings
+    (e.g. ``["Fe/Si", "Mn/Fe"]``). ``None`` (the default) reports the historical seven in
+    :data:`_RATIOS`, so existing callers are unaffected. Each requested ratio is returned with a
+    value, an uncertainty and a status from the SAME evidence checks used for the defaults; a ratio
+    the evidence cannot support (an element not detected, or a disputed cross-energy scale) is kept
+    visible with its reason, never dropped."""
     if _import_xraylib() is None:  # pragma: no cover
         raise AnalysisDependencyError("xraylib is required for joint quantification.")
     xl = _import_xraylib()
     if not observations:
         raise PayloadValidationError("quantify_joint needs at least one acquisition.")
+    requested = _resolve_ratios(ratios, xl)
     cations = [e for e in elements if e.symbol != "O"]
     by_sym = {e.symbol: e for e in cations}
     o_ref = [e for e in elements if e.symbol == "O"]
@@ -401,7 +453,8 @@ def quantify_joint(observations, elements, *, reference, rules: CompositionRules
         obs = observations[0]
         q, _k, info = quantify_matrix_corrected(obs.peaks, elements, excitation_kev=obs.excitation_kev,
                                                 reference=reference, rules=rules)
-        res = _as_joint_result(q, info, reference, obs.label or "acq0")
+        res = _as_joint_result(q, info, reference, obs.label or "acq0", ratios=requested,
+                               rel_sigma_per_ratio=ratios is not None)
         res.physics = {"requested_mode": "matrix_corrected", "secondary_requested": secondary,
                        "secondary_applied": (info.get("secondary_fluorescence", {}) or {}).get("applied", False)
                        if secondary else False, "fluorescence_order": 2 if secondary else 0}
@@ -495,7 +548,7 @@ def quantify_joint(observations, elements, *, reference, rules: CompositionRules
         return math.sqrt((xraw[j][a]["rel"] or 0.0) ** 2 + (xraw[j][b]["rel"] or 0.0) ** 2)
 
     rstat, rval, rrel, rsrc = {}, {}, {}, {}
-    for r in _RATIOS:
+    for r in requested:
         a, b = r.split("/")
         sa, sb = elem_status.get(a), elem_status.get(b)
         rval[r] = (mol[a] / mol[b]) if (a in mol and mol.get(b, 0) > 0) else None
