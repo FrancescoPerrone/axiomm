@@ -111,6 +111,34 @@ Status legend: **API** = implemented + tested in the package; **UI** = deferred 
   (`tests/analysis/test_multienergy.py`, 13 tests.) Not yet ready for a quantitative multi-energy
   accuracy claim — gated on a cross-energy-consistent sensitivity model.
 
+## 7. Acquisition-readiness assessment (operation-dependent preflight)
+- **API entry point:** `axiomm.analysis.readiness.assess_readiness(observations, *, lines, operation,
+  calibration=(), registration=None, detection_z=3.0, robust_snr=10.0)` → `ReadinessReport`. Consumes
+  the same `AcquisitionObservation` + `PeakMeasurementSet` the quant path uses; reuses the xraylib
+  edge lookup and `fusion.verify_registration` (via `RegistrationEvidence.from_group`).
+- **Config fields:** `operation` ∈ {`line_fit`, `corrected_quantification`, `joint_quantification`};
+  caller-supplied `lines` ({symbol: Kα keV}); `CalibrationRecord(name, status∈{recorded, derived,
+  assumed, missing})`; `RegistrationEvidence(verified, common_valid_pixels, total_pixels)`;
+  `detection_z` (only grades *ungraded* measurements — never disables a validity check); `robust_snr`.
+- **Result / status fields:** `ReadinessReport.supported_calculations`, `limitations` (each a reason
+  string), `per_acquisition[].{detected_eligible, excitation_inconsistencies, lines[]}`,
+  `shared_lines[].{linked_acquisitions, usable, robust, evidence}`, `registration`, `calibration`,
+  `provenance`, `diagnostics`. Every `LineReadiness` carries `excitation_eligible`, `edge_kev`,
+  `detection`, `net`/`net_sigma`/`net_over_sigma`, `inconsistency` (`detected_below_edge`), `reason`.
+  Serialise with `to_dict()`.
+- **Intended UI representation (deferred):** a readiness panel keyed to `READINESS_UI_FIELDS` — a
+  per-operation header with a green/amber verdict; a per-acquisition line table (eligible? detected?
+  net ± σ) with below-edge lines flagged amber as an *excitation inconsistency* (candidate causes
+  listed, none asserted); a shared-line linker view (which lines link which acquisitions, usable/
+  robust); a registration + common-valid-support bar; a calibration provenance list
+  (recorded/derived/assumed/missing); and a "supported calculations vs limitations" split where a
+  corrected/joint op shows its exposed calibration gaps rather than hiding them.
+- **Verification criterion:** a supported case exposes `joint_quantification`; insufficient evidence
+  (no eligible line detected) withholds `raw_line_fit`; a registration mismatch withholds
+  `joint_quantification` but keeps `corrected_quantification`; a below-edge detection is flagged
+  `detected_below_edge` and survives a permissive `detection_z`.
+  (`tests/analysis/test_readiness.py`, 10 tests; runnable `docs/examples/readiness_example.py`.)
+
 ---
 
 ## Remaining instrument-information requirements (not software)
