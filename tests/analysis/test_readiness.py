@@ -86,6 +86,23 @@ def test_joint_fully_supported_with_usable_shared_line():
     assert not any(a.excitation_inconsistencies for a in rep.per_acquisition)
 
 
+def test_uncertainty_regime_surfaced_in_line_report():
+    """The report carries each line's uncertainty regime (reporting only — withholding unchanged)."""
+    m = PeakMeasurement(label="Si", center_kev=KA["Si"], net=1.0e6, gross=1.0e6 + 10,
+                        background=1.0, n_channels=25, in_range=True, net_sigma=1600.0,
+                        detection="detected", fit_reduced_chi2=2.6, net_sigma_expanded=2580.0,
+                        uncertainty_regime="model_limited")
+    acq = _obs(13.55, [m], label="only")
+    rep = assess_readiness([acq], lines={"Si": KA["Si"]}, operation="line_fit",
+                           calibration=_full_calibration())
+    line = rep.per_acquisition[0].lines[0]
+    assert line.uncertainty_regime == "model_limited"
+    assert rep.to_dict()["per_acquisition"][0]["lines"][0]["uncertainty_regime"] == "model_limited"
+    assert "uncertainty_regime" in rep.to_dict()["ui_fields"]["lines"]
+    # it is reporting only: the line is still detected/usable
+    assert line.detection == "detected" and line.usable
+
+
 # --------------------------------------------------------------- insufficient evidence
 
 def test_line_fit_unsupported_when_no_eligible_line_detected():

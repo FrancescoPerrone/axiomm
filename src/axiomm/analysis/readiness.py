@@ -82,7 +82,7 @@ READINESS_UI_FIELDS: dict[str, tuple[str, ...]] = {
     "header": ("operation", "n_acquisitions", "overall"),
     "per_acquisition": ("label", "excitation_kev", "detected_eligible", "excitation_inconsistencies"),
     "lines": ("label", "line_kev", "emission_line", "excitation_eligible", "edge_kev", "detection",
-              "net", "net_sigma", "net_over_sigma", "inconsistency", "reason"),
+              "net", "net_sigma", "net_over_sigma", "uncertainty_regime", "inconsistency", "reason"),
     "shared_lines": ("label", "line_kev", "linked_acquisitions", "usable", "robust", "reason"),
     "registration": ("verified", "common_valid_pixels", "total_pixels", "detail"),
     "calibration": ("name", "status", "detail"),
@@ -209,6 +209,10 @@ class LineReadiness:
     usable: bool                        # eligible AND detected (net usable for this line)
     inconsistency: str | None           # "detected_below_edge" when detected yet not eligible
     reason: str
+    #: PeakMeasurement.uncertainty_regime for this line's fit (reporting only; does NOT change
+    #: eligibility, detection or withholding). "model_limited" warns that the quoted net_sigma
+    #: understates the total area uncertainty; "undetermined" when not measured/assessed.
+    uncertainty_regime: str = "undetermined"
 
 
 @dataclass(frozen=True)
@@ -279,6 +283,7 @@ class ReadinessReport:
                     "excitation_eligible": l.excitation_eligible,
                     "detection": l.detection, "net": l.net, "net_sigma": l.net_sigma,
                     "net_over_sigma": l.net_over_sigma, "usable": l.usable,
+                    "uncertainty_regime": l.uncertainty_regime,
                     "inconsistency": l.inconsistency, "reason": l.reason}
         reg = None
         if self.registration is not None:
@@ -492,7 +497,8 @@ def assess_readiness(observations: Sequence[AcquisitionObservation], *,
                           f"{o.excitation_kev:g} keV) and {grade}")
             lr.append(LineReadiness(line_lab, float(line_e), o.excitation_kev, edge, emission, eligible,
                                     grade, net, nsig, (round(snr, 3) if snr is not None else None),
-                                    (is_detected and eligible), inconsistency, reason))
+                                    (is_detected and eligible), inconsistency, reason,
+                                    uncertainty_regime=getattr(m, "uncertainty_regime", "undetermined")))
         if inconsistencies:
             diagnostics.append(Diagnostic(
                 "warning", "excitation_inconsistency",
