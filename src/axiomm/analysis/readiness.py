@@ -42,7 +42,11 @@ from typing import Any
 from axiomm.analysis.errors import PayloadValidationError
 from axiomm.analysis.models import AnalysisProvenance, Diagnostic
 from axiomm.analysis.quant.kfactors import _import_xraylib
-from axiomm.analysis.quant.multienergy import AcquisitionObservation
+from axiomm.analysis.quant.multienergy import (
+    AcquisitionObservation,
+    link_adjacency,
+    link_components,
+)
 
 #: The three operations readiness can be requested for, in increasing calibration demand.
 OPERATIONS: tuple[str, ...] = ("line_fit", "corrected_quantification", "joint_quantification")
@@ -540,6 +544,7 @@ def assess_readiness(observations: Sequence[AcquisitionObservation], *,
     # ---- operation-dependent supported calculations + limitations ------------------------
     supported: list[str] = []
     limitations: list[str] = []
+    connectivity: JointConnectivity | None = None
     any_detected_eligible = any(a.detected_eligible for a in per_acq)
     has_energy_scale = "energy_scale" in by_name and by_name["energy_scale"].satisfied
     has_resolution = "resolution" in by_name and by_name["resolution"].satisfied
@@ -576,18 +581,54 @@ def assess_readiness(observations: Sequence[AcquisitionObservation], *,
     if operation == "joint_quantification":
         n_acq = len(obs)
         usable_shared = [s.label for s in shared if s.usable]
-        responders = [o for o in obs if o.relative_response is not None]
-        link = bool(usable_shared) or len(responders) >= 2
-        reg_ok = registration is not None and registration.verified
+
+        # Connectivity across ALL acquisitions, with the SAME link rule the joint solver propagates
+        # scale along (a usable shared line OR a declared response). A link between A and B cannot
+        # establish a cross-energy quantity for an acquisition no chain reaches.
+        present_sets = [{l.label for l in a.lines
+                         if l.detection == "detected" and l.excitation_eligible} for a in per_acq]
+        has_resp = [o.relative_response is not None for o in obs]
+        comps_idx = link_components(link_adjacency(present_sets, has_resp))
+        comp_order = sorted(comps_idx, key=min)
+        components = tuple(tuple(labels[i] for i in sorted(c)) for c in comp_order)
+        isolated = tuple(labels[next(iter(c))] for c in comp_order if len(c) == 1)
+        comp_of = {i: ci for ci, c in enumerate(comp_order) for i in c}
+        indeterminate_pairs = tuple(
+            (labels[i], labels[j]) for i in range(n_acq) for j in range(i + 1, n_acq)
+            if comp_of[i] != comp_of[j])
+        fully_linked = len(comp_order) <= 1
+        has_cross_link = any(len(c) >= 2 for c in comp_order)
+        connectivity = JointConnectivity(
+            components=components, linked=fully_linked, isolated=isolated,
+            indeterminate_pairs=indeterminate_pairs,
+            detail=("all acquisitions connected into one component"
+                    if fully_linked else
+                    f"{len(comp_order)} disconnected components {list(components)}; cross-energy "
+                    "quantities between components are indeterminate"))
+
+        # Common valid support: zero known support makes the joint calc UNAVAILABLE; unknown support
+        # (grid verified but the common valid mask not established) stays explicitly UNVERIFIED.
+        support_known = registration is not None and registration.common_valid_pixels is not None
+        support_zero = support_known and registration.common_valid_pixels == 0
+
         if n_acq < 2:
             limitations.append("joint_quantification not supported: needs >= 2 acquisitions")
         elif "corrected_quantification" not in supported:
             limitations.append("joint_quantification not supported: corrected_quantification is unavailable")
-        elif not reg_ok:
+        elif registration is None or not registration.verified:
             limitations.append(
                 "joint_quantification not supported: registration is not verified"
                 + (" (no registration evidence supplied)" if registration is None else ""))
-        elif not link:
+        elif support_zero:
+            limitations.append(
+                "joint_quantification not supported: ZERO common valid support — the acquisitions "
+                "share no valid pixel to compare, so the requested joint calculation is unavailable")
+        elif not support_known:
+            limitations.append(
+                "joint_quantification not supported: common valid support is UNVERIFIED — the "
+                "navigation grid is verified but the shared valid mask is not established; supply "
+                "RegistrationEvidence.common_valid_pixels/total_pixels")
+        elif not has_cross_link:
             limitations.append(
                 "joint_quantification cross-energy scale is INDETERMINATE: no usable shared line links "
                 "the acquisitions and fewer than two declare a relative_response — the per-acquisition "
@@ -603,7 +644,14 @@ def assess_readiness(observations: Sequence[AcquisitionObservation], *,
                     f"joint_quantification links via a single shared line {usable_shared} — the "
                     "cross-energy scale rests on one line; any cross-energy ratio stays exploratory "
                     "until a second independent link is available")
-            if registration.common_valid_fraction is not None and registration.common_valid_fraction < 1.0:
+            if not fully_linked:
+                limitations.append(
+                    "joint_quantification: the acquisitions are not all connected (components "
+                    f"{[list(c) for c in components]}); cross-energy quantities between unlinked "
+                    f"acquisitions are INDETERMINATE ({['/'.join(p) for p in indeterminate_pairs]}). "
+                    "Within-component and within-acquisition results are unaffected.")
+            if (registration.common_valid_fraction is not None
+                    and registration.common_valid_fraction < 1.0):
                 limitations.append(
                     f"common valid support is {registration.common_valid_fraction:.1%} of the grid; "
                     "the comparison is limited to the common valid mask")
@@ -628,7 +676,7 @@ def assess_readiness(observations: Sequence[AcquisitionObservation], *,
         operation=operation, n_acquisitions=len(obs), per_acquisition=tuple(per_acq),
         shared_lines=tuple(shared), registration=registration, calibration=cal,
         supported_calculations=tuple(supported), limitations=tuple(limitations),
-        provenance=prov, diagnostics=diagnostics)
+        connectivity=connectivity, provenance=prov, diagnostics=diagnostics)
 
 
 __all__ = [

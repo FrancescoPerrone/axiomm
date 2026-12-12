@@ -175,6 +175,65 @@ def test_settings_change_does_not_disable_validity_checks():
     assert acq.excitation_inconsistencies == ("Fe",)      # physics check survives the setting
 
 
+# --------------------------------------------------------------- joint connectivity + common support
+
+def test_joint_unavailable_on_zero_common_support():
+    # grid verified but the common valid mask is empty -> the joint calc has no pixels to compare
+    low = _obs(2.9, [_pm("Si", 1.0e6, 1600, "detected")], label="low")
+    high = _obs(13.55, [_pm("Si", 3.6e4, 300, "detected")], label="high")
+    reg = RegistrationEvidence(verified=True, common_valid_pixels=0, total_pixels=255)
+    rep = assess_readiness([low, high], lines={"Si": KA["Si"]}, operation="joint_quantification",
+                           calibration=_full_calibration(), registration=reg)
+    assert "joint_quantification" not in rep.supported_calculations
+    assert any("ZERO common valid support" in m for m in rep.limitations)
+    # corrected / within-acquisition information is preserved
+    assert "corrected_quantification" in rep.supported_calculations
+
+
+def test_joint_unverified_when_common_support_unknown():
+    # grid verified, pixel counts not supplied -> support stays explicitly UNVERIFIED, not assumed
+    low = _obs(2.9, [_pm("Si", 1.0e6, 1600, "detected")], label="low")
+    high = _obs(13.55, [_pm("Si", 3.6e4, 300, "detected")], label="high")
+    reg = RegistrationEvidence(verified=True)      # no common_valid_pixels/total_pixels
+    rep = assess_readiness([low, high], lines={"Si": KA["Si"]}, operation="joint_quantification",
+                           calibration=_full_calibration(), registration=reg)
+    assert "joint_quantification" not in rep.supported_calculations
+    assert any("common valid support is UNVERIFIED" in m for m in rep.limitations)
+
+
+def test_joint_disconnected_third_acquisition_is_isolated():
+    # A-B share Si; C measures only Ca and links to neither -> C isolated, A/C and B/C indeterminate.
+    a = _obs(2.9, [_pm("Si", 1.0e6, 1600, "detected")], label="A")
+    b = _obs(13.55, [_pm("Si", 3.6e4, 300, "detected")], label="B")
+    c = _obs(13.55, [_pm("Ca", 6.0e5, 1000, "detected")], label="C")
+    reg = RegistrationEvidence(verified=True, common_valid_pixels=255, total_pixels=255)
+    rep = assess_readiness([a, b, c], lines={"Si": KA["Si"], "Ca": KA["Ca"]},
+                           operation="joint_quantification",
+                           calibration=_full_calibration(), registration=reg)
+    conn = rep.connectivity
+    assert conn is not None and conn.linked is False
+    assert "C" in conn.isolated
+    assert ("A", "C") in conn.indeterminate_pairs and ("B", "C") in conn.indeterminate_pairs
+    assert ("A", "B") not in conn.indeterminate_pairs      # the A-B link is intact
+    assert any("not all connected" in m and "C" in m for m in rep.limitations)
+
+
+def test_joint_transitive_chain_is_one_linked_component():
+    # A-B share Ca, B-C share Fe; A and C share nothing directly but connect transitively through B.
+    a = _obs(13.55, [_pm("Si", 1.0e5, 300, "detected"), _pm("Ca", 6.0e5, 1000, "detected")], label="A")
+    b = _obs(10.0, [_pm("Ca", 6.0e5, 1000, "detected"), _pm("Fe", 1.0e6, 1200, "detected")], label="B")
+    c = _obs(7.5, [_pm("Fe", 1.0e6, 1200, "detected")], label="C")
+    reg = RegistrationEvidence(verified=True, common_valid_pixels=255, total_pixels=255)
+    rep = assess_readiness([a, b, c], lines={"Si": KA["Si"], "Ca": KA["Ca"], "Fe": KA["Fe"]},
+                           operation="joint_quantification",
+                           calibration=_full_calibration(), registration=reg)
+    conn = rep.connectivity
+    assert conn is not None and conn.linked is True
+    assert len(conn.components) == 1 and set(conn.components[0]) == {"A", "B", "C"}
+    assert conn.indeterminate_pairs == ()
+    assert "joint_quantification" in rep.supported_calculations
+
+
 # --------------------------------------------------------------- physically explicit line eligibility
 
 def test_l_line_not_falsely_flagged_below_its_l3_edge():

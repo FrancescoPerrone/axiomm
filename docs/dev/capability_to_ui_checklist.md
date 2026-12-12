@@ -143,7 +143,9 @@ Status legend: **API** = implemented + tested in the package; **UI** = deferred 
   (no eligible line detected) withholds `raw_line_fit`; a registration mismatch withholds
   `joint_quantification` but keeps `corrected_quantification`; a below-edge detection is flagged
   `detected_below_edge` and survives a permissive `detection_z`; a valid L-line is *not* flagged
-  below its (K) edge.
+  below its (K) edge; zero common valid support makes `joint_quantification` unavailable while
+  unknown support stays explicitly unverified; a disconnected acquisition is reported `isolated`
+  with its cross-energy pairs `indeterminate`; a transitive A–B–C chain reports one linked component.
   (`tests/analysis/test_readiness.py`; runnable `docs/examples/readiness_example.py`.)
 
 ---

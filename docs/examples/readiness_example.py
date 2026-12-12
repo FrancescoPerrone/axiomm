@@ -89,6 +89,9 @@ def main() -> int:
     rep = assess_readiness([low, high], lines=LINES, operation="joint_quantification",
                            calibration=full, registration=reg)
     print("   supported:", rep.supported_calculations)
+    print("   connectivity: linked=", rep.connectivity.linked,
+          "components=", rep.connectivity.components,
+          "indeterminate=", rep.connectivity.indeterminate_pairs)
     for s in rep.shared_lines:
         print(f"   shared {s.label}: links {s.linked_acquisitions} usable={s.usable} robust={s.robust}")
     for lim in rep.limitations:
