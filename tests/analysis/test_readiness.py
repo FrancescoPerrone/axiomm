@@ -11,6 +11,7 @@ import json
 import pytest
 
 from axiomm.analysis.errors import PayloadValidationError
+from axiomm.analysis.mineralogy.reference import ElementRef
 from axiomm.analysis.peaks.models import PeakMeasurement, PeakMeasurementSet
 from axiomm.analysis.quant.multienergy import AcquisitionObservation
 from axiomm.analysis.readiness import (
@@ -19,6 +20,16 @@ from axiomm.analysis.readiness import (
     ReadinessReport,
     assess_readiness,
 )
+
+
+def _ref(symbol, line_kev, emission, z):
+    """A caller-supplied line definition in the existing ElementRef representation."""
+    return ElementRef(symbol=symbol, line_energy_kev=line_kev, atomic_weight=1.0,
+                      atomic_number=z, oxide_form=None, emission_line=emission)
+
+
+def _ef_cal():
+    return [CalibrationRecord("energy_scale", "recorded"), CalibrationRecord("resolution", "derived")]
 
 # Kalpha line energies (keV) for the supplied lines
 KA = {"Si": 1.740, "Ca": 3.692, "Fe": 6.404, "Ti": 4.511, "K": 3.314}
@@ -162,6 +173,48 @@ def test_settings_change_does_not_disable_validity_checks():
                            detection_z=1.0e6)
     acq = rep.per_acquisition[0]
     assert acq.excitation_inconsistencies == ("Fe",)      # physics check survives the setting
+
+
+# --------------------------------------------------------------- physically explicit line eligibility
+
+def test_l_line_not_falsely_flagged_below_its_l3_edge():
+    # Au La (9.713 keV) at 13.55 keV excitation: Au L3-edge ~11.92 keV < 13.55 keV -> ELIGIBLE.
+    # A naive K-edge check (Au K-edge ~80.7 keV) would FALSELY call it a below-edge inconsistency.
+    au = _ref("Au", 9.713, "La", 79)
+    acq = _obs(13.55, [_pm("Au", 5.0e4, 400, "detected", center=9.713)], label="g")
+    rep = assess_readiness([acq], lines={"Au": au}, operation="line_fit", calibration=_ef_cal())
+    acqr = rep.per_acquisition[0]
+    au_line = next(l for l in acqr.lines if l.label == "Au")
+    assert au_line.emission_line == "La"
+    assert au_line.edge_kev < 13.55 < 80.0            # the L3 edge was used, not the K edge
+    assert au_line.excitation_eligible and au_line.inconsistency is None
+    assert acqr.excitation_inconsistencies == ()      # NOT falsely flagged
+    assert "raw_line_fit" in rep.supported_calculations
+
+
+def test_l_line_below_its_l3_edge_is_flagged():
+    # Au La at 10.0 keV excitation: below the ~11.92 keV L3 edge -> a real excitation inconsistency.
+    au = _ref("Au", 9.713, "La", 79)
+    acq = _obs(10.0, [_pm("Au", 5.0e4, 400, "detected", center=9.713)], label="g")
+    rep = assess_readiness([acq], lines={"Au": au}, operation="line_fit", calibration=_ef_cal())
+    assert rep.per_acquisition[0].excitation_inconsistencies == ("Au",)
+
+
+def test_unsupported_emission_line_is_rejected_clearly():
+    # An M-line is outside this version's K/L3 edge domain -> reject, do not mis-check against K.
+    u_ma = _ref("U", 3.171, "Ma", 92)
+    acq = _obs(13.55, [_pm("U", 1.0e3, 50, "detected", center=3.171)], label="g")
+    with pytest.raises(PayloadValidationError):
+        assess_readiness([acq], lines={"U": u_ma}, operation="line_fit", calibration=_ef_cal())
+
+
+def test_bare_kev_value_still_means_k_alpha_k_edge():
+    # The backward-compatible float form implies a K-alpha line checked against the K edge.
+    low = _obs(2.9, [_pm("Fe", 6.7e4, 420, "detected")], label="low")
+    rep = assess_readiness([low], lines={"Fe": KA["Fe"]}, operation="line_fit", calibration=_ef_cal())
+    fe = next(l for l in rep.per_acquisition[0].lines if l.label == "Fe")
+    assert fe.emission_line == "Ka"
+    assert fe.inconsistency == "detected_below_edge"  # Fe K-edge 7.11 keV > 2.9 keV
 
 
 # --------------------------------------------------------------- serialisation + validation

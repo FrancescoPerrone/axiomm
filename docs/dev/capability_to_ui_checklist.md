@@ -117,27 +117,34 @@ Status legend: **API** = implemented + tested in the package; **UI** = deferred 
   the same `AcquisitionObservation` + `PeakMeasurementSet` the quant path uses; reuses the xraylib
   edge lookup and `fusion.verify_registration` (via `RegistrationEvidence.from_group`).
 - **Config fields:** `operation` ∈ {`line_fit`, `corrected_quantification`, `joint_quantification`};
-  caller-supplied `lines` ({symbol: Kα keV}); `CalibrationRecord(name, status∈{recorded, derived,
-  assumed, missing})`; `RegistrationEvidence(verified, common_valid_pixels, total_pixels)`;
+  caller-supplied `lines` (`{symbol: keV}` for a K-alpha line, or `{symbol: ElementRef}` /
+  any object carrying `line_energy_kev` + `emission_line` to make the family explicit — `Ka`→K edge,
+  `La`→L3 edge; unsupported families are rejected); `CalibrationRecord(name, status∈{recorded,
+  derived, assumed, missing})`; `RegistrationEvidence(verified, common_valid_pixels, total_pixels)`;
   `detection_z` (only grades *ungraded* measurements — never disables a validity check); `robust_snr`.
 - **Result / status fields:** `ReadinessReport.supported_calculations`, `limitations` (each a reason
   string), `per_acquisition[].{detected_eligible, excitation_inconsistencies, lines[]}`,
-  `shared_lines[].{linked_acquisitions, usable, robust, evidence}`, `registration`, `calibration`,
-  `provenance`, `diagnostics`. Every `LineReadiness` carries `excitation_eligible`, `edge_kev`,
-  `detection`, `net`/`net_sigma`/`net_over_sigma`, `inconsistency` (`detected_below_edge`), `reason`.
+  `shared_lines[].{linked_acquisitions, usable, robust, evidence}`, `registration`, `connectivity`
+  (`JointConnectivity.{components, linked, isolated, indeterminate_pairs}` — joint only),
+  `calibration`, `provenance`, `diagnostics`. Every `LineReadiness` carries `emission_line`,
+  `excitation_eligible`, `edge_kev` (the shell-correct edge), `detection`,
+  `net`/`net_sigma`/`net_over_sigma`, `inconsistency` (`detected_below_edge`), `reason`.
   Serialise with `to_dict()`.
 - **Intended UI representation (deferred):** a readiness panel keyed to `READINESS_UI_FIELDS` — a
-  per-operation header with a green/amber verdict; a per-acquisition line table (eligible? detected?
-  net ± σ) with below-edge lines flagged amber as an *excitation inconsistency* (candidate causes
-  listed, none asserted); a shared-line linker view (which lines link which acquisitions, usable/
-  robust); a registration + common-valid-support bar; a calibration provenance list
-  (recorded/derived/assumed/missing); and a "supported calculations vs limitations" split where a
-  corrected/joint op shows its exposed calibration gaps rather than hiding them.
+  per-operation header with a green/amber verdict; a per-acquisition line table (family + edge?
+  eligible? detected? net ± σ) with below-edge lines flagged amber as an *excitation inconsistency*
+  (candidate causes listed, none asserted); a shared-line linker view (which lines link which
+  acquisitions, usable/robust); a **connectivity graph** for joint ops (linked components, isolated
+  acquisitions, indeterminate cross-energy pairs); a registration + common-valid-support bar; a
+  calibration provenance list (recorded/derived/assumed/missing); and a "supported calculations vs
+  limitations" split where a corrected/joint op shows its exposed calibration gaps rather than hiding
+  them.
 - **Verification criterion:** a supported case exposes `joint_quantification`; insufficient evidence
   (no eligible line detected) withholds `raw_line_fit`; a registration mismatch withholds
   `joint_quantification` but keeps `corrected_quantification`; a below-edge detection is flagged
-  `detected_below_edge` and survives a permissive `detection_z`.
-  (`tests/analysis/test_readiness.py`, 10 tests; runnable `docs/examples/readiness_example.py`.)
+  `detected_below_edge` and survives a permissive `detection_z`; a valid L-line is *not* flagged
+  below its (K) edge.
+  (`tests/analysis/test_readiness.py`; runnable `docs/examples/readiness_example.py`.)
 
 ---
 

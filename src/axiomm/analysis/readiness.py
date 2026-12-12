@@ -8,7 +8,10 @@ already consumes** — it adds no new spectral fitter and no new physics:
 
 * excitation  — the existing physical-data lookup (xraylib absorption edges, as in
   :mod:`axiomm.analysis.fusion.selection`) decides which supplied lines are
-  *excitation-eligible* at each acquisition's energy;
+  *excitation-eligible* at each acquisition's energy. The edge SHELL follows the line's
+  emission family (K edge for a ``Ka`` line, L3 edge for a ``La`` line), reusing the
+  ``emission_line`` representation on :class:`~axiomm.analysis.mineralogy.reference.ElementRef`
+  — so an L-line is never falsely diagnosed as below its (much higher) K edge;
 * measurement — each acquisition is an :class:`~axiomm.analysis.quant.multienergy.AcquisitionObservation`
   carrying a :class:`~axiomm.analysis.peaks.models.PeakMeasurementSet`, so the
   *detected* lines and their evidence (net, net_sigma, grade) come straight from
@@ -60,16 +63,26 @@ _REQUIRED_CALIBRATION: dict[str, tuple[str, ...]] = {
 
 _CALIBRATION_STATUSES: frozenset[str] = frozenset({"recorded", "derived", "assumed", "missing"})
 
+#: Characteristic lines this version can place an absorption edge for, matching the quant path's
+#: supported families (:data:`axiomm.analysis.quant.kfactors._LINE_ATTR`). ``Ka`` is gated by the
+#: K edge, ``La`` by the L3 edge (the same rule as
+#: :func:`axiomm.analysis.fusion.selection.element_edge_kev`). A line outside this domain is rejected
+#: with a clear error rather than silently checked against the wrong (K) edge — which would otherwise
+#: produce a FALSE below-edge diagnosis for a perfectly valid L-line measurement.
+_SUPPORTED_EMISSION_LINES: tuple[str, ...] = ("Ka", "La")
+_EMISSION_SHELL: dict[str, str] = {"Ka": "K", "La": "L3"}
+
 #: The fields a future readiness UI renders, grouped by panel. Recorded here (not in the UI) so the
 #: report and the UI cannot drift: the UI consumes :meth:`ReadinessReport.to_dict` keys named here.
 READINESS_UI_FIELDS: dict[str, tuple[str, ...]] = {
     "header": ("operation", "n_acquisitions", "overall"),
     "per_acquisition": ("label", "excitation_kev", "detected_eligible", "excitation_inconsistencies"),
-    "lines": ("label", "line_kev", "excitation_eligible", "edge_kev", "detection",
+    "lines": ("label", "line_kev", "emission_line", "excitation_eligible", "edge_kev", "detection",
               "net", "net_sigma", "net_over_sigma", "inconsistency", "reason"),
     "shared_lines": ("label", "line_kev", "linked_acquisitions", "usable", "robust", "reason"),
     "registration": ("verified", "common_valid_pixels", "total_pixels", "detail"),
     "calibration": ("name", "status", "detail"),
+    "connectivity": ("components", "linked", "isolated", "indeterminate_pairs", "detail"),
     "verdict": ("supported_calculations", "limitations"),
 }
 
@@ -183,6 +196,7 @@ class LineReadiness:
     line_kev: float
     excitation_kev: float
     edge_kev: float | None
+    emission_line: str                  # "Ka"/"La" — the characteristic line; selects the edge shell
     excitation_eligible: bool
     detection: str                      # the PeakMeasurement grade (or "not_measured")
     net: float | None
@@ -200,6 +214,28 @@ class AcquisitionReadiness:
     lines: tuple[LineReadiness, ...]
     detected_eligible: tuple[str, ...]
     excitation_inconsistencies: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class JointConnectivity:
+    """How the supplied acquisitions connect for a joint (cross-energy) inference.
+
+    Two acquisitions are *linked* when they share a usable line (an overlap) or both declare a
+    ``relative_response`` — the SAME rule the joint solver uses for scale propagation
+    (:func:`axiomm.analysis.quant.multienergy.link_components`). The scale propagates transitively
+    along links, so a chain A–B–C connects A to C through B. A link between A and B does NOT
+    establish a cross-energy quantity for an acquisition C that no chain reaches: those stay
+    ``indeterminate``. ``components`` are the connected groups (acquisition labels); ``linked`` is
+    True only when every acquisition lies in one component; ``isolated`` are acquisitions alone in
+    their component; ``indeterminate_pairs`` are acquisition pairs in different components (their
+    cross-energy quantities cannot be fixed).
+    """
+
+    components: tuple[tuple[str, ...], ...]
+    linked: bool
+    isolated: tuple[str, ...]
+    indeterminate_pairs: tuple[tuple[str, str], ...]
+    detail: str
 
 
 @dataclass(frozen=True)
@@ -227,6 +263,7 @@ class ReadinessReport:
     calibration: tuple[CalibrationRecord, ...]
     supported_calculations: tuple[str, ...]
     limitations: tuple[str, ...]
+    connectivity: JointConnectivity | None = None
     provenance: AnalysisProvenance | None = None
     diagnostics: list = field(default_factory=list)
 
@@ -234,7 +271,8 @@ class ReadinessReport:
         """A JSON-friendly dict (no numpy scalars, no dataclass instances)."""
         def line(l: LineReadiness) -> dict:
             return {"label": l.label, "line_kev": l.line_kev, "excitation_kev": l.excitation_kev,
-                    "edge_kev": l.edge_kev, "excitation_eligible": l.excitation_eligible,
+                    "edge_kev": l.edge_kev, "emission_line": l.emission_line,
+                    "excitation_eligible": l.excitation_eligible,
                     "detection": l.detection, "net": l.net, "net_sigma": l.net_sigma,
                     "net_over_sigma": l.net_over_sigma, "usable": l.usable,
                     "inconsistency": l.inconsistency, "reason": l.reason}
@@ -261,6 +299,12 @@ class ReadinessReport:
                  "robust": s.robust, "evidence": s.evidence, "reason": s.reason}
                 for s in self.shared_lines],
             "registration": reg,
+            "connectivity": (None if self.connectivity is None else {
+                "components": [list(c) for c in self.connectivity.components],
+                "linked": self.connectivity.linked,
+                "isolated": list(self.connectivity.isolated),
+                "indeterminate_pairs": [list(p) for p in self.connectivity.indeterminate_pairs],
+                "detail": self.connectivity.detail}),
             "calibration": [{"name": c.name, "status": c.status, "value": c.value,
                              "detail": c.detail} for c in self.calibration],
             "supported_calculations": list(self.supported_calculations),
@@ -300,6 +344,30 @@ def _edge_kev(xl, symbol: str, shell: str = "K") -> float:
     return float(xl.EdgeEnergy(int(z), s))
 
 
+def _line_spec(label: str, value) -> tuple[float, str]:
+    """Normalise a supplied line definition to ``(line_energy_keV, emission_line)``.
+
+    Reuses the existing line/reference representation to make the physics explicit rather than
+    assuming a K line: a value carrying ``line_energy_kev`` + ``emission_line`` (e.g. an
+    :class:`axiomm.analysis.mineralogy.reference.ElementRef`) supplies both, so an L-line is checked
+    against its L3 edge, not the K edge. A bare keV number is the backward-compatible shorthand for a
+    K-alpha line. The emission family must be in :data:`_SUPPORTED_EMISSION_LINES`; anything else is
+    rejected with a clear error (this version places only K/L3 edges), so a valid-but-unsupported
+    request fails loudly instead of being silently mis-diagnosed against the wrong edge.
+    """
+    if isinstance(value, bool):
+        raise PayloadValidationError(f"line {label!r} energy must be a finite keV > 0; got {value!r}.")
+    if isinstance(value, (int, float)):
+        return float(value), "Ka"
+    line_kev = getattr(value, "line_energy_kev", None)
+    emission = getattr(value, "emission_line", None)
+    if line_kev is None or emission is None:
+        raise PayloadValidationError(
+            f"line {label!r}: value must be a keV number (a K-alpha line) or carry "
+            f"line_energy_kev + emission_line (e.g. an ElementRef); got {type(value).__name__}.")
+    return float(line_kev), str(emission)
+
+
 def _graded_detection(m, detection_z: float) -> str:
     """Reuse the measurement's grade; grade an ungraded ('unknown') one from net/sigma.
 
@@ -332,7 +400,12 @@ def assess_readiness(observations: Sequence[AcquisitionObservation], *,
 
     ``observations`` are the same :class:`AcquisitionObservation` objects ``quantify_joint`` consumes
     (one per acquisition: excitation energy + a ``PeakMeasurementSet`` + optional
-    ``relative_response``). ``lines`` is the caller's ``{element_symbol: line_energy_keV}`` map.
+    ``relative_response``). ``lines`` maps ``element_symbol`` to the caller's line definition: either
+    a bare ``line_energy_keV`` number (the backward-compatible shorthand for a K-alpha line, gauged
+    against the K edge) or an object carrying ``line_energy_kev`` + ``emission_line`` (e.g. an
+    :class:`~axiomm.analysis.mineralogy.reference.ElementRef`), whose family selects the edge shell
+    (``Ka`` -> K, ``La`` -> L3). Only :data:`_SUPPORTED_EMISSION_LINES` are accepted; any other family
+    is rejected rather than silently checked against the wrong edge.
     ``operation`` is one of :data:`OPERATIONS`. ``calibration`` declares each input's provenance.
     ``registration`` carries the co-registration + common-valid-support evidence (required for the
     joint operation). ``detection_z`` only grades *ungraded* measurements; ``robust_snr`` is the
@@ -349,17 +422,28 @@ def assess_readiness(observations: Sequence[AcquisitionObservation], *,
         raise PayloadValidationError("assess_readiness needs at least one acquisition.")
     if not lines:
         raise PayloadValidationError("assess_readiness needs at least one supplied line.")
-    for lab, e in lines.items():
-        if not (isinstance(e, (int, float)) and math.isfinite(float(e)) and e > 0):
-            raise PayloadValidationError(
-                f"line {lab!r} energy must be a finite keV > 0; got {e!r}.")
     for c in calibration:
         if not isinstance(c, CalibrationRecord):
             raise PayloadValidationError(
                 f"calibration entries must be CalibrationRecord; got {type(c).__name__}.")
 
+    # Normalise each supplied line to (energy, emission family) and pick the matching edge SHELL, so
+    # eligibility is physically explicit (an L-line is gauged against its L3 edge, never the K edge).
+    specs: dict[str, tuple[float, str]] = {}
+    for lab, value in lines.items():
+        line_e, emission = _line_spec(lab, value)
+        if not (math.isfinite(line_e) and line_e > 0):
+            raise PayloadValidationError(
+                f"line {lab!r} energy must be a finite keV > 0; got {line_e!r}.")
+        if emission not in _SUPPORTED_EMISSION_LINES:
+            raise PayloadValidationError(
+                f"line {lab!r} emission_line {emission!r} is unsupported; this version places edges "
+                f"only for {list(_SUPPORTED_EMISSION_LINES)} (K/L3 shells). Supply a supported line or "
+                "extend the edge domain.")
+        specs[lab] = (line_e, emission)
+
     xl = _import_xraylib()
-    edges = {lab: _edge_kev(xl, lab) for lab in lines}
+    edges = {lab: _edge_kev(xl, lab, _EMISSION_SHELL[specs[lab][1]]) for lab in lines}
     diagnostics: list[Diagnostic] = []
 
     # ---- per-acquisition line readiness --------------------------------------------------
@@ -370,13 +454,14 @@ def assess_readiness(observations: Sequence[AcquisitionObservation], *,
         lr: list[LineReadiness] = []
         detected_eligible: list[str] = []
         inconsistencies: list[str] = []
-        for line_lab, line_e in lines.items():
+        for line_lab, (line_e, emission) in specs.items():
             edge = edges[line_lab]
+            edge_name = f"{_EMISSION_SHELL[emission]}-edge"
             eligible = o.excitation_kev > edge
             m = _peak_by_label(o.peaks, line_lab)
             if m is None:
-                lr.append(LineReadiness(line_lab, float(line_e), o.excitation_kev, edge, eligible,
-                                        "not_measured", None, None, None, False, None,
+                lr.append(LineReadiness(line_lab, float(line_e), o.excitation_kev, edge, emission,
+                                        eligible, "not_measured", None, None, None, False, None,
                                         reason=("not in this acquisition's measurement set"
                                                 + ("" if eligible else "; also below the excitation edge"))))
                 continue
@@ -389,18 +474,20 @@ def assess_readiness(observations: Sequence[AcquisitionObservation], *,
             if is_detected and not eligible:
                 inconsistency = "detected_below_edge"
                 inconsistencies.append(line_lab)
-                reason = (f"DETECTED yet NOT excitation-eligible: {line_lab} K-edge {edge:.3f} keV is "
-                          f"above the {o.excitation_kev:g} keV excitation, so the beam cannot fluoresce "
-                          "it — an excitation inconsistency (cause to be investigated, not assumed)")
+                reason = (f"DETECTED yet NOT excitation-eligible: {line_lab} {emission} {edge_name} "
+                          f"{edge:.3f} keV is above the {o.excitation_kev:g} keV excitation, so the beam "
+                          "cannot fluoresce it — an excitation inconsistency (cause to be investigated, "
+                          "not assumed)")
             elif is_detected and eligible:
                 detected_eligible.append(line_lab)
-                reason = f"excitation-eligible (edge {edge:.3f} keV) and detected ({grade})"
+                reason = f"excitation-eligible ({emission} {edge_name} {edge:.3f} keV) and detected ({grade})"
             elif eligible:
-                reason = f"excitation-eligible (edge {edge:.3f} keV) but {grade}"
+                reason = f"excitation-eligible ({emission} {edge_name} {edge:.3f} keV) but {grade}"
             else:
-                reason = f"not excitation-eligible (edge {edge:.3f} keV > {o.excitation_kev:g} keV) and {grade}"
-            lr.append(LineReadiness(line_lab, float(line_e), o.excitation_kev, edge, eligible, grade,
-                                    net, nsig, (round(snr, 3) if snr is not None else None),
+                reason = (f"not excitation-eligible ({emission} {edge_name} {edge:.3f} keV > "
+                          f"{o.excitation_kev:g} keV) and {grade}")
+            lr.append(LineReadiness(line_lab, float(line_e), o.excitation_kev, edge, emission, eligible,
+                                    grade, net, nsig, (round(snr, 3) if snr is not None else None),
                                     (is_detected and eligible), inconsistency, reason))
         if inconsistencies:
             diagnostics.append(Diagnostic(
@@ -417,7 +504,7 @@ def assess_readiness(observations: Sequence[AcquisitionObservation], *,
 
     # ---- shared lines that can link acquisitions -----------------------------------------
     shared: list[SharedLineReadiness] = []
-    for line_lab, line_e in lines.items():
+    for line_lab, (line_e, _emission) in specs.items():
         ev: dict[str, dict] = {}
         linked: list[str] = []
         usable_each: list[bool] = []
@@ -531,7 +618,7 @@ def assess_readiness(observations: Sequence[AcquisitionObservation], *,
     prov = AnalysisProvenance(
         tool="readiness", backend="acquisition_readiness",
         params={"operation": operation, "n_acquisitions": len(obs),
-                "lines": {k: float(v) for k, v in lines.items()},
+                "lines": {k: {"line_kev": e, "emission_line": em} for k, (e, em) in specs.items()},
                 "detection_z": detection_z, "robust_snr": robust_snr,
                 "xraylib_backend": "xraylib",
                 "required_calibration": list(required),
@@ -546,6 +633,6 @@ def assess_readiness(observations: Sequence[AcquisitionObservation], *,
 
 __all__ = [
     "OPERATIONS", "READINESS_UI_FIELDS", "CalibrationRecord", "RegistrationEvidence",
-    "LineReadiness", "AcquisitionReadiness", "SharedLineReadiness", "ReadinessReport",
-    "assess_readiness",
+    "LineReadiness", "AcquisitionReadiness", "SharedLineReadiness", "JointConnectivity",
+    "ReadinessReport", "assess_readiness",
 ]
