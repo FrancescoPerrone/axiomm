@@ -214,6 +214,54 @@ def _AW(sym):
     return _AWG.get(sym, 1.0)
 
 
+def link_adjacency(present, has_response):
+    """Undirected acquisition link graph, shared by the joint solver and the readiness preflight.
+
+    Acquisition ``j`` and ``k`` are linked when they share a *present* line (an overlap) OR both
+    declare a response. ``present`` is a sequence of sets (per-acquisition linking lines — detected
+    cations in the solver, detected+eligible lines in the preflight); ``has_response`` a sequence of
+    bools. Returns ``{j: {neighbour indices}}``. One definition keeps the connectivity rule identical
+    on both sides, so readiness cannot claim a link the solver would not propagate scale along.
+    """
+    n = len(present)
+    adj = {j: set() for j in range(n)}
+    for j in range(n):
+        for k in range(n):
+            if j != k and (present[j] & present[k] or (has_response[j] and has_response[k])):
+                adj[j].add(k)
+    return adj
+
+
+def reachable_component(adj, root):
+    """The connected component containing ``root``, plus the ``parent`` map (the link path)."""
+    comp, frontier, parent = {root}, [root], {}
+    while frontier:
+        cur = frontier.pop()
+        for k in adj[cur]:
+            if k not in comp:
+                comp.add(k)
+                parent[k] = cur
+                frontier.append(k)
+    return comp, parent
+
+
+def link_components(adj):
+    """All connected components of ``adj`` as frozensets, each listed once (ordered by least member).
+
+    Transitivity is inherent: a chain j–m–k puts j, m and k in one component even if j and k do not
+    link directly.
+    """
+    seen: set = set()
+    comps: list = []
+    for start in sorted(adj):
+        if start in seen:
+            continue
+        comp, _ = reachable_component(adj, start)
+        seen |= comp
+        comps.append(frozenset(comp))
+    return comps
+
+
 def _solve_joint_log(by_sym, xraw, observations, ref_idx, labels, reference, rules):
     """Shared-response weighted least-squares in LOG space.
 
@@ -231,21 +279,10 @@ def _solve_joint_log(by_sym, xraw, observations, ref_idx, labels, reference, rul
     z = float(getattr(rules, "detection_z", 3.0))
     n_acq = len(observations)
     present = [set(xraw[j]) & set(by_sym) for j in range(n_acq)]
-    # connectivity: acquisitions linked by a shared element OR a declared-response pair
-    adj = {j: set() for j in range(n_acq)}
-    for j in range(n_acq):
-        for k in range(n_acq):
-            if j != k and (present[j] & present[k] or
-                           (observations[j].relative_response and observations[k].relative_response)):
-                adj[j].add(k)
-    comp, frontier, parent = {ref_idx}, [ref_idx], {}
-    while frontier:
-        cur = frontier.pop()
-        for k in adj[cur]:
-            if k not in comp:
-                comp.add(k)
-                parent[k] = cur                      # the node it links through (for the link graph)
-                frontier.append(k)
+    # connectivity: acquisitions linked by a shared element OR a declared-response pair (same rule the
+    # readiness preflight reuses, via link_adjacency / reachable_component).
+    adj = link_adjacency(present, [bool(obs.relative_response) for obs in observations])
+    comp, parent = reachable_component(adj, ref_idx)
     comp_acqs = sorted(comp)
     comp_cats = sorted({s for j in comp_acqs for s in present[j]})
     outside = sorted({s for j in range(n_acq) if j not in comp for s in present[j]} - set(comp_cats))
