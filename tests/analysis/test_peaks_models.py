@@ -28,6 +28,41 @@ def test_measurement_set_net_by_label():
     assert ms.diagnostics == []
 
 
+def test_uncertainty_regime_fields_default_to_undetermined():
+    """New optional fit-quality fields are backward-compatible defaults."""
+    m = PeakMeasurement("Si", 1.74, 100.0, 130.0, 10.0, 3, True)
+    assert m.fit_reduced_chi2 is None
+    assert m.net_sigma_expanded is None
+    assert m.uncertainty_regime == "undetermined"
+
+
+def test_uncertainty_regime_fields_accepted_and_validated():
+    m = PeakMeasurement("Si", 1.74, 100.0, 130.0, 10.0, 5, True, net_sigma=4.0,
+                        detection="detected", fit_reduced_chi2=2.6,
+                        net_sigma_expanded=6.4, uncertainty_regime="model_limited")
+    assert m.fit_reduced_chi2 == 2.6
+    assert m.net_sigma_expanded == 6.4
+    assert m.uncertainty_regime == "model_limited"
+
+
+def test_expanded_sigma_cannot_be_below_counting_sigma():
+    with pytest.raises(PayloadValidationError):
+        PeakMeasurement("Si", 1.74, 100.0, 130.0, 10.0, 5, True, net_sigma=4.0,
+                        net_sigma_expanded=3.0, uncertainty_regime="counting_limited")
+
+
+def test_bad_uncertainty_regime_rejected():
+    with pytest.raises(PayloadValidationError):
+        PeakMeasurement("Si", 1.74, 100.0, 130.0, 10.0, 5, True, net_sigma=4.0,
+                        uncertainty_regime="nonsense")
+
+
+def test_negative_reduced_chi2_rejected():
+    with pytest.raises(PayloadValidationError):
+        PeakMeasurement("Si", 1.74, 100.0, 130.0, 10.0, 5, True, net_sigma=4.0,
+                        fit_reduced_chi2=-1.0)
+
+
 def test_conforming_object_satisfies_protocol():
     class Dummy:
         name = "d"

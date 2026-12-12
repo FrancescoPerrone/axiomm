@@ -26,6 +26,18 @@ def _is_int(value: object) -> bool:
 DETECTION_STATUSES: frozenset[str] = frozenset(
     {"detected", "below_detection", "measured_zero", "unavailable", "unknown"})
 
+#: How much of the reported area uncertainty the fit can vouch for, from the window goodness of fit.
+#: ``counting_limited`` — the window residual is consistent with counting statistics (reduced chi^2
+#:     at or below the configured threshold): ``net_sigma`` is the dominant uncertainty and the
+#:     1-sigma interval is usable as a total-area confidence interval;
+#: ``model_limited`` — the residual shows structure beyond counting noise (reduced chi^2 above the
+#:     threshold: line-shape, background or calibration mismatch): ``net_sigma`` UNDERSTATES the total
+#:     area uncertainty, so treat it as a lower bound and prefer ``net_sigma_expanded``;
+#: ``undetermined`` — no uncertainty or no goodness-of-fit was assessed (the frozen net-intensity
+#:     extractor, a hand-built measurement, or a line that could not be fitted).
+UNCERTAINTY_REGIMES: frozenset[str] = frozenset(
+    {"counting_limited", "model_limited", "undetermined"})
+
 
 @dataclass(frozen=True)
 class PeakMeasurement:
@@ -54,8 +66,23 @@ class PeakMeasurement:
     background: float   # per-channel background under the peak
     n_channels: int     # channels in the peak window
     in_range: bool      # was the line inside the axis span
-    net_sigma: float | None = None   # 1-sigma uncertainty on net, or None if not assessed
+    net_sigma: float | None = None   # 1-sigma COUNTING-statistics uncertainty on net, or None
     detection: str = "unknown"       # evidence grade; one of DETECTION_STATUSES
+    #: Reduced chi^2 of the fit over the peak window (model vs data, per-channel Poisson variance),
+    #: or ``None`` when no fit residual was assessed. A value near 1 means the residual is consistent
+    #: with counting noise; a value well above 1 means unmodelled structure (line shape / background /
+    #: calibration). It is a MODEL-ADEQUACY statistic, not a second area.
+    fit_reduced_chi2: float | None = None
+    #: Expanded 1-sigma area uncertainty: ``net_sigma * sqrt(max(fit_reduced_chi2, 1))`` — the standard
+    #: least-squares covariance rescaling, computed per fit from its OWN residual (not a blanket
+    #: multiplier, not a specimen-specific correction). It folds the residual DISPERSION beyond
+    #: counting noise (line-shape / background / response mismatch) into the interval; it does NOT
+    #: capture a reproducible calibration BIAS. ``None`` when no uncertainty/goodness-of-fit exists.
+    #: Never below ``net_sigma``.
+    net_sigma_expanded: float | None = None
+    #: Which uncertainty the interval can vouch for (see :data:`UNCERTAINTY_REGIMES`); defaults to
+    #: ``"undetermined"`` so an unassessed measurement is explicitly ungraded, not silently trusted.
+    uncertainty_regime: str = "undetermined"
 
     def __post_init__(self) -> None:
         if not self.label:
@@ -91,6 +118,32 @@ class PeakMeasurement:
                 f"PeakMeasurement.detection must be one of {sorted(DETECTION_STATUSES)}; "
                 f"got {self.detection!r} for {self.label!r}."
             )
+        if self.fit_reduced_chi2 is not None and not (
+                isinstance(self.fit_reduced_chi2, (int, float))
+                and math.isfinite(float(self.fit_reduced_chi2)) and self.fit_reduced_chi2 >= 0):
+            raise PayloadValidationError(
+                f"PeakMeasurement.fit_reduced_chi2 must be a non-negative finite number or None; "
+                f"got {self.fit_reduced_chi2!r} for {self.label!r}."
+            )
+        if self.net_sigma_expanded is not None and not (
+                isinstance(self.net_sigma_expanded, (int, float))
+                and math.isfinite(float(self.net_sigma_expanded)) and self.net_sigma_expanded >= 0):
+            raise PayloadValidationError(
+                f"PeakMeasurement.net_sigma_expanded must be a non-negative finite number or None; "
+                f"got {self.net_sigma_expanded!r} for {self.label!r}."
+            )
+        # The expanded interval is an INFLATION of the counting interval: it can never be narrower.
+        if (self.net_sigma_expanded is not None and self.net_sigma is not None
+                and self.net_sigma_expanded < self.net_sigma - 1e-9):
+            raise PayloadValidationError(
+                f"PeakMeasurement.net_sigma_expanded ({self.net_sigma_expanded!r}) must be >= "
+                f"net_sigma ({self.net_sigma!r}) for {self.label!r}."
+            )
+        if self.uncertainty_regime not in UNCERTAINTY_REGIMES:
+            raise PayloadValidationError(
+                f"PeakMeasurement.uncertainty_regime must be one of {sorted(UNCERTAINTY_REGIMES)}; "
+                f"got {self.uncertainty_regime!r} for {self.label!r}."
+            )
 
 
 @dataclass
@@ -119,4 +172,4 @@ class PeakMeasurementSet:
         return {m.label: m.net for m in self.measurements}
 
 
-__all__ = ["DETECTION_STATUSES", "PeakMeasurement", "PeakMeasurementSet"]
+__all__ = ["DETECTION_STATUSES", "UNCERTAINTY_REGIMES", "PeakMeasurement", "PeakMeasurementSet"]
