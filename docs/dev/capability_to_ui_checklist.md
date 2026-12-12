@@ -13,16 +13,45 @@ Status legend: **API** = implemented + tested in the package; **UI** = deferred 
 - **API entry point:** `axiomm.analysis.peaks.LocalFitMeasurer` (produces graded
   `PeakMeasurement`s); grade helper internal.
 - **Config fields:** `LocalFitConfig.detection_z` (critical level in sigma; default 3.0; units:
-  multiples of the net's 1-sigma). Also `noise_kev`, `fano`, `eps_kev`, `window_sigma`.
-- **Result / status fields:** `PeakMeasurement.net_sigma` (1-sigma on net, keV·counts scale) and
+  multiples of the net's 1-sigma). Also `noise_kev`, `fano`, `eps_kev`, `window_sigma`,
+  `chi2_regime_threshold` (window reduced-χ² boundary for the uncertainty regime; default 2.0).
+- **Result / status fields:** `PeakMeasurement.net_sigma` (1-sigma COUNTING uncertainty on net) and
   `PeakMeasurement.detection` ∈ `DETECTION_STATUSES` = {detected, below_detection, measured_zero,
   unavailable, unknown}. Provenance: `detection_z`, `detection_criterion`.
-- **Intended UI representation (deferred):** per-line chip/badge coloured by grade (detected /
-  below-detection / measured-zero / unavailable), with the net ± 1σ on hover; a per-cluster legend.
-  Below-detection shown as an upper-limit (≤) marker, never as a measured value or a zero.
 - **Verification criterion:** on a spectrum with a line that has no injected peak, that line's
   `detection` is `below_detection`/`measured_zero` (never `detected`) and its raw `net` is
   unchanged by the grade. (`tests/analysis/test_local_fit.py::test_local_fit_grades_evidence_and_reports_uncertainty`.)
+
+## 1b. Area-uncertainty regime (counting vs model-limited)
+- **API entry point:** `LocalFitMeasurer.measure(...)` populates it on every fitted `PeakMeasurement`;
+  surfaced in the readiness report per line (`LineReadiness.uncertainty_regime`,
+  `READINESS_UI_FIELDS["lines"]`) and persisted by the peaks v2 JSON adapter.
+- **Config fields:** `LocalFitConfig.chi2_regime_threshold` (serialisable; recorded in provenance
+  with `uncertainty_regime_criterion`).
+- **Result / status fields:** `PeakMeasurement.fit_reduced_chi2` (window goodness of fit),
+  `PeakMeasurement.net_sigma_expanded` (= `net_sigma·√(max(reduced_chi2,1))`, never below
+  `net_sigma`), `PeakMeasurement.uncertainty_regime` ∈ `UNCERTAINTY_REGIMES` = {counting_limited,
+  model_limited, undetermined}. `net_sigma` stays counting-only, so detection, ratios and withholding
+  are unchanged — this is an added uncertainty read-out, not a re-weighting.
+- **What each uncertainty includes (state wherever it is shown):** `net_sigma` = counting statistics
+  ONLY (random scatter); it excludes line-shape, background, overlap and calibration, so it is a LOWER
+  BOUND on the total area uncertainty. `net_sigma_expanded` inflates it for the misfit the window can
+  SEE; it still omits a bias from a well-fitting-but-wrong model and calibration, so it is a partial
+  floor, not a calibrated total. `uncertainty_regime` is a FIT DIAGNOSTIC, not an accuracy verdict —
+  `counting_limited` means only that the residual is consistent with counting noise (a well-fitting
+  model can still be biased, e.g. the sulfur counterexample in the audit).
+- **Intended UI representation (deferred):** the per-line net ± σ chip shows the **counting** σ by
+  default, labelled as counting-only (not a total-uncertainty interval); when the regime is
+  `model_limited`, mark the interval as a floor (e.g. a "⚠ model-limited" tag or a hatched extension
+  out to `net_sigma_expanded`) with the window reduced-χ² on hover. `counting_limited` renders as a
+  plain counting interval WITHOUT implying the area is accurate; `undetermined` carries no interval
+  claim. A propagated ratio uncertainty (e.g. "±0.1%") is likewise counting-only and must be labelled
+  so when model uncertainty is unquantified.
+- **Verification criterion:** a clean Gaussian + counting noise is `counting_limited` with
+  `net_sigma_expanded ≈ net_sigma`; a peak with an unmodelled low-energy tail at high counts is
+  `model_limited` with `fit_reduced_chi2 > threshold` and `net_sigma_expanded > net_sigma`.
+  (`tests/analysis/test_local_fit.py::test_reports_uncertainty_regime_and_expanded_sigma`,
+  `::test_model_limited_regime_flagged_when_shape_mismatches`.)
 
 ## 2. Weak-evidence screen before matrix reconstruction
 - **API entry point:** `axiomm.analysis.quant.quantify_matrix_corrected` (consumes the grade);

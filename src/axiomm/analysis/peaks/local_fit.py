@@ -62,6 +62,30 @@ def _grade(net: float, net_sigma: float, z: float) -> str:
     return "detected" if net >= z * net_sigma else "below_detection"
 
 
+def _assess_uncertainty(net_sigma, reduced_chi2, threshold):
+    """Expanded 1-sigma area uncertainty and FIT-DIAGNOSTIC regime from the window goodness of fit.
+
+    ``net_sigma`` stays the COUNTING-statistics sigma. The expanded sigma is the standard
+    least-squares covariance rescaling ``net_sigma * sqrt(max(reduced_chi2, 1))`` — computed per fit
+    from its OWN residual, so it is neither a blanket multiplier nor a specimen-specific correction.
+    It inflates ``net_sigma`` for residual DISPERSION the window CAN see (line-shape, background,
+    overlap) but NOT for a bias left by a model that fits well yet is wrong, nor for calibration. The
+    regime is a diagnostic of the residual, NOT a verdict on area accuracy: ``counting_limited`` when
+    the residual is consistent with counting noise (reduced_chi2 <= threshold) — the fit reveals no
+    unmodelled structure, which does not certify the area — and ``model_limited`` above it, where the
+    counting ``net_sigma`` certainly understates the total uncertainty; ``undetermined`` when no sigma
+    or no goodness-of-fit is available.
+
+    Returns ``(net_sigma_expanded, regime)``.
+    """
+    if (net_sigma is None or reduced_chi2 is None
+            or not math.isfinite(float(reduced_chi2)) or not math.isfinite(float(net_sigma))):
+        return None, "undetermined"
+    expanded = float(net_sigma) * math.sqrt(max(float(reduced_chi2), 1.0))
+    regime = "model_limited" if float(reduced_chi2) > float(threshold) else "counting_limited"
+    return expanded, regime
+
+
 @dataclass(frozen=True)
 class LocalFitConfig:
     """Detector-resolution model and fit window for the constrained local fit.
@@ -93,6 +117,15 @@ class LocalFitConfig:
     #: screened together a larger value guards against multiplicity. The grade NEVER edits the
     #: reported net — it only qualifies the evidence.
     detection_z: float = 3.0
+    #: Window reduced-chi^2 above which a fit's uncertainty regime is graded ``model_limited`` (the
+    #: residual shows structure beyond counting noise, so the counting ``net_sigma`` understates the
+    #: total area uncertainty). At or below it the fit is ``counting_limited``: the residual reveals no
+    #: unmodelled structure — this does NOT certify the area, only that ``net_sigma`` is not
+    #: contradicted by the residual. 2.0 is a conventional "fit clearly worse than counting noise"
+    #: boundary; it is configuration, not a baked constant, and is recorded in provenance. Changing it
+    #: only re-labels the regime and rescales nothing — the expanded sigma is continuous in reduced
+    #: chi^2 and independent of this threshold.
+    chi2_regime_threshold: float = 2.0
     #: Opt-in silicon-escape correction (see class docstring). Default OFF: the shipped
     #: extractor is unchanged until a real detector escape response is established.
     escape_correction: bool = False
@@ -122,6 +155,9 @@ class LocalFitConfig:
             raise PayloadValidationError(f"window_sigma must be > 0; got {self.window_sigma!r}.")
         if self.detection_z < 0:
             raise PayloadValidationError(f"detection_z must be >= 0; got {self.detection_z!r}.")
+        if self.chi2_regime_threshold <= 0:
+            raise PayloadValidationError(
+                f"chi2_regime_threshold must be > 0; got {self.chi2_regime_threshold!r}.")
         if not 0.0 <= self.escape_fraction < 1.0:
             raise PayloadValidationError(
                 f"escape_fraction must be in [0, 1); got {self.escape_fraction!r}.")
@@ -154,13 +190,20 @@ class LocalFitConfig:
         return self.escape_correction and (self.escape_ratio_fn is not None or self.escape_fraction > 0.0)
 
 
-def _fit_window(x, y, center, sig, window_sigma, bin_kev, *, shot_var=None, gross_value=None,
-                escape_models=None, escape_cal_rel=0.0):
+def _fit_window(x, y, center, sig, window_sigma, bin_kev, *, sat_terms=None, shot_var=None,
+                gross_value=None, escape_models=None, escape_cal_rel=0.0):
     """Fit a fixed-centre fixed-sigma Gaussian + local linear background to one window.
 
     Returns ``(net, gross, bg_at_center, net_sigma, scale)``. ``y`` is the (possibly
     escape-subtracted, SIGNED) counts over the window ``x``. The optional hooks are used only by
     the escape pass and leave the default path byte-identical:
+
+    * ``sat_terms`` — ``[(sat_center_i, sat_sig_i, area_ratio_i), ...]`` physics satellites (e.g. a
+      Kbeta line) whose AREA is tied to the main line by ``area_ratio_i``. They enter the SAME fitted
+      amplitude as one combined peak-shape column, so an unmodelled satellite can no longer tilt the
+      local background or inflate the main net. The reported ``net`` stays the MAIN line's windowed
+      area (``amp * scale``); satellites are modelled, not reported. ``None`` (default) is the plain
+      single-Gaussian fit, byte-identical to before.
 
     * ``shot_var`` — per-channel Poisson variance to use for the shot-noise term. The default
       (``None``) uses ``max(model_i, 1)`` as always; the escape pass passes the ORIGINAL count
@@ -175,7 +218,16 @@ def _fit_window(x, y, center, sig, window_sigma, bin_kev, *, shot_var=None, gros
       parent counting-noise terms stay INDEPENDENT — ``sum_i p_i^2 * parent_rel_i^2``.
     """
     g = np.exp(-0.5 * ((x - center) / sig) ** 2)
-    design = np.column_stack([g, (x - center), np.ones_like(x)])
+    # Peak-shape column: the unit-height main Gaussian, plus any physics satellites tied by AREA
+    # ratio. A satellite's unit-height Gaussian is weighted by area_ratio * (sig / sat_sig) so that
+    # its AREA (not its height) is area_ratio times the main line's; the fitted amplitude ``amp``
+    # therefore stays the MAIN line's peak height and ``net = amp * scale`` is unchanged in meaning.
+    peak = g
+    if sat_terms:
+        for sat_center, sat_sig, area_ratio in sat_terms:
+            peak = peak + float(area_ratio) * (sig / float(sat_sig)) * np.exp(
+                -0.5 * ((x - float(sat_center)) / float(sat_sig)) ** 2)
+    design = np.column_stack([peak, (x - center), np.ones_like(x)])
     coef, *_ = np.linalg.lstsq(design, y, rcond=None)
     amp = float(coef[0])
     # reported per-channel background at the centre (informational; the net comes from amp).
@@ -195,8 +247,8 @@ def _fit_window(x, y, center, sig, window_sigma, bin_kev, *, shot_var=None, gros
     # variance Var(y_i). The default uses max(model_i, 1); the escape pass supplies the original
     # count expectation (shot_var). net_sigma scales amp's sigma by the same factor.
     pinv_row = np.linalg.pinv(design)[0]
+    model = design @ coef
     if shot_var is None:
-        model = design @ coef
         var_per_channel = np.maximum(model, 1.0)
     else:
         var_per_channel = np.asarray(shot_var, dtype=float)
@@ -211,7 +263,11 @@ def _fit_window(x, y, center, sig, window_sigma, bin_kev, *, shot_var=None, gros
         for proj, (_em, parent_rel) in zip(projections, escape_models):
             amp_var += proj ** 2 * float(parent_rel) ** 2
     net_sigma = max(math.sqrt(max(amp_var, 0.0)) * scale, 0.0)
-    return net, gross, bg_at_center, net_sigma, scale
+    # Window goodness of fit: reduced chi^2 of the fitted model against the (signed) window counts,
+    # using the same per-channel variance as the uncertainty. dof = channels - 3 fitted params.
+    dof = max(len(y) - design.shape[1], 1)
+    reduced_chi2 = float(np.sum((np.asarray(y, dtype=float) - model) ** 2 / var_per_channel) / dof)
+    return net, gross, bg_at_center, net_sigma, scale, reduced_chi2
 
 
 class LocalFitMeasurer:
@@ -222,12 +278,26 @@ class LocalFitMeasurer:
     def __init__(self, config: LocalFitConfig | None = None) -> None:
         self.config = config or LocalFitConfig()
 
-    def measure(self, spectrum, energy_axis, line_energies) -> PeakMeasurementSet:
+    def measure(self, spectrum, energy_axis, line_energies, *,
+                satellites=None) -> PeakMeasurementSet:
+        """Measure net areas for the requested lines.
+
+        ``satellites`` (optional) maps a line label to a sequence of ``(satellite_energy_kev,
+        area_ratio)`` pairs — physics companion lines (e.g. a Kbeta) whose AREA is a fixed fraction
+        of that line's. When supplied, the fit window is extended to enclose the satellites and they
+        are modelled jointly (amplitude tied by ``area_ratio``, width from the same resolution
+        model), so a companion line that clips the window edge can no longer tilt the local
+        background or bias the reported net. The reported ``net`` is still the MAIN line's windowed
+        area; satellites are modelled, not reported. Omitting ``satellites`` (the default) is the
+        plain single-Gaussian fit and is byte-identical to before. The ratios/energies are supplied
+        by the CALLER (e.g. from xraylib) — the fitter stays element- and physics-agnostic.
+        """
         spec = np.asarray(spectrum, dtype=float)
         if spec.ndim != 1:
             raise PayloadValidationError(f"spectrum must be 1-D; got shape {spec.shape}.")
         if not np.all(np.isfinite(spec)):
             raise PayloadValidationError("spectrum contains non-finite values.")
+        satellites = satellites or {}
 
         energy = resolve_energy_axis(energy_axis, spec.size)
         cfg = self.config
@@ -252,7 +322,18 @@ class LocalFitMeasurer:
 
             sig = cfg.sigma(center)
             w = cfg.window_sigma * sig
-            mask = (energy >= center - w) & (energy <= center + w)
+            lo, hi = center - w, center + w
+            # resolve satellites for this line and extend the window to enclose them, so a companion
+            # line near/just past the main window edge is fully captured and modelled (not left to
+            # tilt the local background).
+            sat_terms = []
+            for sat_e, sat_ratio in satellites.get(label, ()):  # (energy_kev, area_ratio)
+                sat_e = float(sat_e)
+                sat_sig = cfg.sigma(sat_e)
+                sat_terms.append((sat_e, sat_sig, float(sat_ratio)))
+                lo = min(lo, sat_e - cfg.window_sigma * sat_sig)
+                hi = max(hi, sat_e + cfg.window_sigma * sat_sig)
+            mask = (energy >= lo) & (energy <= hi)
             n_peak = int(mask.sum())
             if n_peak < 4:
                 # too few channels to fit the 3-parameter local model: explicit UNAVAILABLE /
@@ -267,11 +348,15 @@ class LocalFitMeasurer:
 
             x = energy[mask]
             y = spec[mask]
-            net, gross, bg_at_center, net_sigma, scale = _fit_window(
-                x, y, center, sig, cfg.window_sigma, bin_kev)
+            net, gross, bg_at_center, net_sigma, scale, reduced_chi2 = _fit_window(
+                x, y, center, sig, cfg.window_sigma, bin_kev, sat_terms=sat_terms or None)
             detection = _grade(net, net_sigma, cfg.detection_z)
-            measurements.append(PeakMeasurement(label, center, net, gross, bg_at_center, n_peak, True,
-                                                net_sigma=net_sigma, detection=detection))
+            net_sigma_expanded, regime = _assess_uncertainty(
+                net_sigma, reduced_chi2, cfg.chi2_regime_threshold)
+            measurements.append(PeakMeasurement(
+                label, center, net, gross, bg_at_center, n_peak, True,
+                net_sigma=net_sigma, detection=detection, fit_reduced_chi2=reduced_chi2,
+                net_sigma_expanded=net_sigma_expanded, uncertainty_regime=regime))
             fit_state[label] = {"index": len(measurements) - 1, "center": center, "sig": sig,
                                 "mask": mask, "x": x, "scale": scale, "net": net,
                                 "net_sigma": net_sigma, "n_peak": n_peak}
@@ -280,10 +365,21 @@ class LocalFitMeasurer:
             self._apply_escape_correction(spec, energy, bin_kev, cfg, measurements,
                                           fit_state, diagnostics)
 
+        sat_modelled = {str(k): len(tuple(v)) for k, v in satellites.items() if v}
         provenance = AnalysisProvenance(
             tool="peaks", backend=self.name,
             params={"noise_kev": cfg.noise_kev, "fano": cfg.fano, "eps_kev": cfg.eps_kev,
                     "window_sigma": cfg.window_sigma, "detection_z": cfg.detection_z,
+                    "satellites_modelled": sat_modelled,
+                    "satellite_model": "area-tied physics companion lines (e.g. Kbeta) jointly fitted "
+                    "with the main line; reported net is the main line's windowed area" if sat_modelled
+                    else "none (plain single-Gaussian fit)",
+                    "chi2_regime_threshold": cfg.chi2_regime_threshold,
+                    "uncertainty_regime_criterion": "fit diagnostic (not an area-accuracy verdict): "
+                    "window reduced chi^2 <= chi2_regime_threshold => counting_limited (residual "
+                    "consistent with counting noise; does NOT certify the area); above => model_limited "
+                    "(net_sigma understates total area uncertainty; use net_sigma_expanded = "
+                    "net_sigma * sqrt(max(reduced_chi2, 1)) as a partial floor). net_sigma stays counting-only.",
                     "escape_correction": cfg.escape_correction,
                     "escape_ratio": ("calibrated_fn" if cfg.escape_ratio_fn is not None
                                      else cfg.escape_fraction),
@@ -365,15 +461,19 @@ class LocalFitMeasurer:
                 continue
 
             gross_value = float(np.sum(y_obs))            # preserve the ORIGINAL measured gross
-            net, gross, bg_at_center, net_sigma, scale = _fit_window(
+            net, gross, bg_at_center, net_sigma, scale, reduced_chi2 = _fit_window(
                 x, residual, center, sig, cfg.window_sigma, bin_kev,
                 shot_var=shot_var, gross_value=gross_value, escape_models=escape_models,
                 escape_cal_rel=cfg.escape_fraction_rel_sigma)
             detection = _grade(net, net_sigma, cfg.detection_z)
+            net_sigma_expanded, regime = _assess_uncertainty(
+                net_sigma, reduced_chi2, cfg.chi2_regime_threshold)
             idx = st["index"]
             measurements[idx] = PeakMeasurement(label, center, net, gross, bg_at_center,
                                                 st["n_peak"], True, net_sigma=net_sigma,
-                                                detection=detection)
+                                                detection=detection, fit_reduced_chi2=reduced_chi2,
+                                                net_sigma_expanded=net_sigma_expanded,
+                                                uncertainty_regime=regime)
             # generic interference ratio: predicted escape area / target line area (same full-area
             # convention), UNAVAILABLE when the corrected target is below detection.
             target_area = full_area(net)

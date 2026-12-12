@@ -454,5 +454,75 @@ def read_reliability(directory, stem: str):
     )
 
 
-__all__ = ["SCHEMA_VERSION", "read_kfactors", "read_quant", "read_reliability",
-           "write_kfactors", "write_quant", "write_reliability"]
+def _validate_joint_dict(doc: dict, where: str) -> None:
+    """Lightweight structural check for a joint result: the identifying and reportable fields exist
+    with the right container types. (The adapter is internal, not a stable public contract.)"""
+    _req(doc, "reference_element", str, where)
+    _req(doc, "reference_acquisition", str, where)
+    if not _is_int(doc.get("n_acquisitions")):
+        raise PayloadSerializationError(f"{where}: n_acquisitions must be an integer.")
+    if not isinstance(doc.get("converged"), bool):
+        raise PayloadSerializationError(f"{where}: converged must be a bool.")
+    _num_mapping(doc, "acquisition_energies", where, non_negative=True)   # label -> excitation keV
+    for key in ("wt_percent_element", "wt_percent_oxide", "element_status", "element_rel_sigma",
+                "acquisition_scales", "ratio_status", "ratio_value", "ratio_rel_sigma",
+                "ratio_source", "physics"):
+        _req(doc, key, dict, where)
+
+
+def write_joint(jr, directory, stem: str, *, overwrite: bool = False) -> Path:
+    """Write a :class:`JointQuantResult` to ``<stem>_joint.json``.
+
+    The saved document is self-identifying: it records the acquisitions and the excitation energies
+    the joint inference used (``acquisition_energies``, ``reference_acquisition``, ``n_acquisitions``)
+    alongside the reportable composition, ratio statuses/values/uncertainties and provenance.
+    """
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{stem}_joint.json"
+    _guard(path, overwrite)
+    doc = {
+        "schema_version": SCHEMA_VERSION, "kind": "joint",
+        "wt_percent_element": dict(jr.wt_percent_element),
+        "wt_percent_oxide": dict(jr.wt_percent_oxide),
+        "reference_element": jr.reference_element,
+        "element_status": dict(jr.element_status),
+        "element_rel_sigma": dict(jr.element_rel_sigma),
+        "acquisition_scales": dict(jr.acquisition_scales),
+        "ratio_status": dict(jr.ratio_status),
+        "ratio_value": dict(jr.ratio_value),
+        "ratio_rel_sigma": dict(jr.ratio_rel_sigma),
+        "ratio_source": dict(jr.ratio_source),
+        "physics": dict(jr.physics),
+        "converged": bool(jr.converged),
+        "n_acquisitions": int(jr.n_acquisitions),
+        "reference_acquisition": jr.reference_acquisition,
+        "acquisition_energies": {str(k): float(v) for k, v in jr.acquisition_energies.items()},
+        "provenance": _prov_to_dict(jr.provenance),
+        "diagnostics": _diags_to_list(jr.diagnostics),
+    }
+    return _write_validated(doc, path, _validate_joint_dict, f"{stem}_joint (write)")
+
+
+def read_joint(directory, stem: str):
+    """Read a :class:`JointQuantResult` written by :func:`write_joint`."""
+    from axiomm.analysis.quant.multienergy import JointQuantResult
+    path = Path(directory) / f"{stem}_joint.json"
+    doc = _load_doc(path, "joint")
+    _validate_joint_dict(doc, path.name)
+    return JointQuantResult(
+        wt_percent_element=doc["wt_percent_element"], wt_percent_oxide=doc["wt_percent_oxide"],
+        reference_element=doc["reference_element"], element_status=doc["element_status"],
+        element_rel_sigma=doc["element_rel_sigma"], acquisition_scales=doc["acquisition_scales"],
+        ratio_status=doc["ratio_status"], ratio_value=doc["ratio_value"],
+        ratio_rel_sigma=doc["ratio_rel_sigma"], ratio_source=doc["ratio_source"],
+        physics=doc["physics"], converged=doc["converged"], n_acquisitions=doc["n_acquisitions"],
+        reference_acquisition=doc["reference_acquisition"],
+        acquisition_energies=doc["acquisition_energies"],
+        provenance=_validate_provenance(doc, path.name),
+        diagnostics=_diags_from_list(doc.get("diagnostics", [])),
+    )
+
+
+__all__ = ["SCHEMA_VERSION", "read_kfactors", "read_quant", "read_reliability", "read_joint",
+           "write_kfactors", "write_quant", "write_reliability", "write_joint"]

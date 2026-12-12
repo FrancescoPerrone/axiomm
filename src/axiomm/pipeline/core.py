@@ -101,7 +101,15 @@ def _apply_count_basis_grades(norm_sets, raw_sets):
         for m in ns.measurements:
             rg = rawmap.get(m.label)
             if rg is not None:
-                new_ms.append(dataclasses.replace(m, detection=rg.detection, net_sigma=rg.net_sigma))
+                # The significance evidence comes from the RAW (counting-basis) fit: transfer the whole
+                # uncertainty family together (net_sigma, its expanded companion, the goodness-of-fit
+                # and the regime) so they stay mutually consistent and the expanded>=counting invariant
+                # holds. The quantified ``net`` stays the normalized one.
+                new_ms.append(dataclasses.replace(
+                    m, detection=rg.detection, net_sigma=rg.net_sigma,
+                    fit_reduced_chi2=rg.fit_reduced_chi2,
+                    net_sigma_expanded=rg.net_sigma_expanded,
+                    uncertainty_regime=rg.uncertainty_regime))
             else:
                 new_ms.append(m)
         out.append(dataclasses.replace(ns, measurements=tuple(new_ms)))

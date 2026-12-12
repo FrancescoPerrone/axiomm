@@ -147,6 +147,9 @@ class JointQuantResult:
     converged: bool
     n_acquisitions: int
     reference_acquisition: str
+    #: Acquisition label -> its excitation energy (keV). Records which acquisitions and energies the
+    #: joint inference used, so the saved result is self-identifying (survives save/load).
+    acquisition_energies: dict = field(default_factory=dict)
     provenance: AnalysisProvenance | None = None
     diagnostics: list = field(default_factory=list)
 
@@ -492,6 +495,7 @@ def quantify_joint(observations, elements, *, reference, rules: CompositionRules
                                                 reference=reference, rules=rules)
         res = _as_joint_result(q, info, reference, obs.label or "acq0", ratios=requested,
                                rel_sigma_per_ratio=ratios is not None)
+        res.acquisition_energies = {(obs.label or "acq0"): obs.excitation_kev}
         res.physics = {"requested_mode": "matrix_corrected", "secondary_requested": secondary,
                        "secondary_applied": (info.get("secondary_fluorescence", {}) or {}).get("applied", False)
                        if secondary else False, "fluorescence_order": 2 if secondary else 0}
@@ -643,7 +647,10 @@ def quantify_joint(observations, elements, *, reference, rules: CompositionRules
         element_status=elem_status, element_rel_sigma=elem_rel, acquisition_scales=scales,
         ratio_status=rstat, ratio_value=rval, ratio_rel_sigma=rrel, ratio_source=rsrc, physics=physics,
         converged=bool(delta <= rules.tol), n_acquisitions=len(observations),
-        reference_acquisition=ref_label, provenance=prov, diagnostics=diagnostics)
+        reference_acquisition=ref_label,
+        acquisition_energies={labels[i]: observations[i].excitation_kev
+                              for i in range(len(observations))},
+        provenance=prov, diagnostics=diagnostics)
 
 
 def _combine_log(values, rels):
