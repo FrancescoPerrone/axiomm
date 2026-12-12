@@ -171,6 +171,17 @@ def main() -> int:
         assert back.acquisition_energies == {"low_4.6keV": 4.6, "high_13.55keV": 13.55}
         assert back.ratio_status == result.ratio_status
     print("   round trip OK — the saved result is self-identifying.")
+
+    print("=" * 80)
+    print("5) one decision a mineral mapper can make from this saved evidence")
+    best = min(reportable, key=lambda t: (t[2] if t[2] is not None else 1e9)) if reportable else None
+    if best:
+        print(f"   -> REPORT {best[0]} = {best[1]:.4g} (±{100*best[2]:.1f}% counting) as the best-"
+              "constrained ratio for mapping this region,")
+        print("      treating the ± as a lower bound and checking its lines are not model_limited;")
+    for r, why in withheld:
+        print(f"   -> do NOT map {r}: withheld because {why}. To obtain it, acquire longer or at an "
+              "energy that excites that line, then re-run.")
     return 0
 
 
