@@ -143,6 +143,45 @@ def test_detection_z_must_be_nonnegative():
         LocalFitConfig(detection_z=-1.0)
 
 
+def test_chi2_regime_threshold_must_be_positive():
+    with pytest.raises(PayloadValidationError, match="chi2_regime_threshold"):
+        LocalFitConfig(chi2_regime_threshold=0.0)
+
+
+def test_reports_uncertainty_regime_and_expanded_sigma():
+    """A good Gaussian fit is counting_limited; the expanded sigma is never below net_sigma."""
+    y, e, gain = _two_line_spectrum()
+    ms = {m.label: m for m in LocalFitMeasurer(LocalFitConfig()).measure(
+        y, _Ax(y.size, gain, 0.0), {"Si": 1.740, "Fe": 6.404}).measurements}
+    for lab in ("Si", "Fe"):
+        m = ms[lab]
+        assert m.fit_reduced_chi2 is not None and m.fit_reduced_chi2 >= 0
+        assert m.net_sigma_expanded is not None
+        assert m.net_sigma_expanded >= m.net_sigma - 1e-9
+        assert m.uncertainty_regime in ("counting_limited", "model_limited")
+    # a clean Gaussian + counting noise fits well -> counting_limited, expanded ~ counting sigma
+    assert ms["Fe"].uncertainty_regime == "counting_limited"
+    assert ms["Fe"].net_sigma_expanded == pytest.approx(ms["Fe"].net_sigma, rel=0.5)
+
+
+def test_model_limited_regime_flagged_when_shape_mismatches():
+    """A peak with a low-energy tail the Gaussian cannot model inflates the window reduced chi^2 at
+    high counts -> model_limited, and the expanded sigma exceeds the counting sigma."""
+    gain, nch, cen, area = 0.01, 1000, 6.404, 2.0e6
+    e = gain * np.arange(nch)
+    s = _sigma(cen)
+    y = 5.0 + area * np.exp(-0.5 * ((e - cen) / s) ** 2) / (s * math.sqrt(2 * math.pi)) * gain
+    tau = 1.5 * s                                   # add a 15% low-energy exponential shelf
+    tail = np.where(e <= cen, np.exp((e - cen) / tau), 0.0)
+    y = y + 0.15 * area * tail / (tail.sum())
+    ms = {m.label: m for m in LocalFitMeasurer(LocalFitConfig()).measure(
+        y, _Ax(nch, gain, 0.0), {"Fe": cen}).measurements}
+    m = ms["Fe"]
+    assert m.uncertainty_regime == "model_limited"
+    assert m.fit_reduced_chi2 > LocalFitConfig().chi2_regime_threshold
+    assert m.net_sigma_expanded > m.net_sigma
+
+
 # --- silicon-escape correction (opt-in; default OFF) ------------------------------------------
 
 def _ti_fe_escape_spectrum(a_ti=60000.0, a_fe=300000.0, f_esc=0.02, gain=0.01, nch=1000, clean=True,

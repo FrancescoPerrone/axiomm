@@ -62,6 +62,27 @@ def _grade(net: float, net_sigma: float, z: float) -> str:
     return "detected" if net >= z * net_sigma else "below_detection"
 
 
+def _assess_uncertainty(net_sigma, reduced_chi2, threshold):
+    """Expanded 1-sigma area uncertainty and usability regime from the window goodness of fit.
+
+    ``net_sigma`` stays the COUNTING-statistics sigma. The expanded sigma is the standard
+    least-squares covariance rescaling ``net_sigma * sqrt(max(reduced_chi2, 1))`` — computed per fit
+    from its OWN residual, so it is neither a blanket multiplier nor a specimen-specific correction.
+    It captures residual DISPERSION beyond counting noise (line-shape, background, response mismatch)
+    but NOT a reproducible calibration bias. The regime is ``counting_limited`` when the residual is
+    consistent with counting noise (reduced_chi2 <= threshold) and ``model_limited`` above it;
+    ``undetermined`` when no sigma or no goodness-of-fit is available.
+
+    Returns ``(net_sigma_expanded, regime)``.
+    """
+    if (net_sigma is None or reduced_chi2 is None
+            or not math.isfinite(float(reduced_chi2)) or not math.isfinite(float(net_sigma))):
+        return None, "undetermined"
+    expanded = float(net_sigma) * math.sqrt(max(float(reduced_chi2), 1.0))
+    regime = "model_limited" if float(reduced_chi2) > float(threshold) else "counting_limited"
+    return expanded, regime
+
+
 @dataclass(frozen=True)
 class LocalFitConfig:
     """Detector-resolution model and fit window for the constrained local fit.
@@ -93,6 +114,14 @@ class LocalFitConfig:
     #: screened together a larger value guards against multiplicity. The grade NEVER edits the
     #: reported net — it only qualifies the evidence.
     detection_z: float = 3.0
+    #: Window reduced-chi^2 above which a fit's uncertainty regime is graded ``model_limited`` (the
+    #: residual shows structure beyond counting noise, so the counting ``net_sigma`` understates the
+    #: total area uncertainty). At or below it the fit is ``counting_limited`` and the 1-sigma interval
+    #: is usable as a total-area CI. 2.0 is a conventional "fit clearly worse than counting noise"
+    #: boundary; it is configuration, not a baked constant, and is recorded in provenance. Changing it
+    #: only re-labels the regime and rescales nothing — the expanded sigma is continuous in reduced
+    #: chi^2 and independent of this threshold.
+    chi2_regime_threshold: float = 2.0
     #: Opt-in silicon-escape correction (see class docstring). Default OFF: the shipped
     #: extractor is unchanged until a real detector escape response is established.
     escape_correction: bool = False
@@ -122,6 +151,9 @@ class LocalFitConfig:
             raise PayloadValidationError(f"window_sigma must be > 0; got {self.window_sigma!r}.")
         if self.detection_z < 0:
             raise PayloadValidationError(f"detection_z must be >= 0; got {self.detection_z!r}.")
+        if self.chi2_regime_threshold <= 0:
+            raise PayloadValidationError(
+                f"chi2_regime_threshold must be > 0; got {self.chi2_regime_threshold!r}.")
         if not 0.0 <= self.escape_fraction < 1.0:
             raise PayloadValidationError(
                 f"escape_fraction must be in [0, 1); got {self.escape_fraction!r}.")
@@ -195,8 +227,8 @@ def _fit_window(x, y, center, sig, window_sigma, bin_kev, *, shot_var=None, gros
     # variance Var(y_i). The default uses max(model_i, 1); the escape pass supplies the original
     # count expectation (shot_var). net_sigma scales amp's sigma by the same factor.
     pinv_row = np.linalg.pinv(design)[0]
+    model = design @ coef
     if shot_var is None:
-        model = design @ coef
         var_per_channel = np.maximum(model, 1.0)
     else:
         var_per_channel = np.asarray(shot_var, dtype=float)
@@ -211,7 +243,11 @@ def _fit_window(x, y, center, sig, window_sigma, bin_kev, *, shot_var=None, gros
         for proj, (_em, parent_rel) in zip(projections, escape_models):
             amp_var += proj ** 2 * float(parent_rel) ** 2
     net_sigma = max(math.sqrt(max(amp_var, 0.0)) * scale, 0.0)
-    return net, gross, bg_at_center, net_sigma, scale
+    # Window goodness of fit: reduced chi^2 of the fitted model against the (signed) window counts,
+    # using the same per-channel variance as the uncertainty. dof = channels - 3 fitted params.
+    dof = max(len(y) - design.shape[1], 1)
+    reduced_chi2 = float(np.sum((np.asarray(y, dtype=float) - model) ** 2 / var_per_channel) / dof)
+    return net, gross, bg_at_center, net_sigma, scale, reduced_chi2
 
 
 class LocalFitMeasurer:
@@ -267,11 +303,15 @@ class LocalFitMeasurer:
 
             x = energy[mask]
             y = spec[mask]
-            net, gross, bg_at_center, net_sigma, scale = _fit_window(
+            net, gross, bg_at_center, net_sigma, scale, reduced_chi2 = _fit_window(
                 x, y, center, sig, cfg.window_sigma, bin_kev)
             detection = _grade(net, net_sigma, cfg.detection_z)
-            measurements.append(PeakMeasurement(label, center, net, gross, bg_at_center, n_peak, True,
-                                                net_sigma=net_sigma, detection=detection))
+            net_sigma_expanded, regime = _assess_uncertainty(
+                net_sigma, reduced_chi2, cfg.chi2_regime_threshold)
+            measurements.append(PeakMeasurement(
+                label, center, net, gross, bg_at_center, n_peak, True,
+                net_sigma=net_sigma, detection=detection, fit_reduced_chi2=reduced_chi2,
+                net_sigma_expanded=net_sigma_expanded, uncertainty_regime=regime))
             fit_state[label] = {"index": len(measurements) - 1, "center": center, "sig": sig,
                                 "mask": mask, "x": x, "scale": scale, "net": net,
                                 "net_sigma": net_sigma, "n_peak": n_peak}
@@ -284,6 +324,11 @@ class LocalFitMeasurer:
             tool="peaks", backend=self.name,
             params={"noise_kev": cfg.noise_kev, "fano": cfg.fano, "eps_kev": cfg.eps_kev,
                     "window_sigma": cfg.window_sigma, "detection_z": cfg.detection_z,
+                    "chi2_regime_threshold": cfg.chi2_regime_threshold,
+                    "uncertainty_regime_criterion": "window reduced chi^2 <= chi2_regime_threshold => "
+                    "counting_limited (net_sigma usable as a total-area CI); above => model_limited "
+                    "(net_sigma understates total area uncertainty; use net_sigma_expanded = "
+                    "net_sigma * sqrt(max(reduced_chi2, 1)) as a floor). net_sigma stays counting-only.",
                     "escape_correction": cfg.escape_correction,
                     "escape_ratio": ("calibrated_fn" if cfg.escape_ratio_fn is not None
                                      else cfg.escape_fraction),
@@ -365,15 +410,19 @@ class LocalFitMeasurer:
                 continue
 
             gross_value = float(np.sum(y_obs))            # preserve the ORIGINAL measured gross
-            net, gross, bg_at_center, net_sigma, scale = _fit_window(
+            net, gross, bg_at_center, net_sigma, scale, reduced_chi2 = _fit_window(
                 x, residual, center, sig, cfg.window_sigma, bin_kev,
                 shot_var=shot_var, gross_value=gross_value, escape_models=escape_models,
                 escape_cal_rel=cfg.escape_fraction_rel_sigma)
             detection = _grade(net, net_sigma, cfg.detection_z)
+            net_sigma_expanded, regime = _assess_uncertainty(
+                net_sigma, reduced_chi2, cfg.chi2_regime_threshold)
             idx = st["index"]
             measurements[idx] = PeakMeasurement(label, center, net, gross, bg_at_center,
                                                 st["n_peak"], True, net_sigma=net_sigma,
-                                                detection=detection)
+                                                detection=detection, fit_reduced_chi2=reduced_chi2,
+                                                net_sigma_expanded=net_sigma_expanded,
+                                                uncertainty_regime=regime)
             # generic interference ratio: predicted escape area / target line area (same full-area
             # convention), UNAVAILABLE when the corrected target is below detection.
             target_area = full_area(net)
