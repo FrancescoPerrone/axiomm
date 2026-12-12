@@ -11,9 +11,11 @@ from __future__ import annotations
 
 from axiomm.analysis.quant.cliff_lorimer import quantify, quantify_cluster_means
 from axiomm.analysis.quant.io import (
+    read_joint,
     read_kfactors,
     read_quant,
     read_reliability,
+    write_joint,
     write_kfactors,
     write_quant,
     write_reliability,
@@ -56,10 +58,12 @@ __all__ = [
     "quantify_cluster_means",
     "quantify_joint",
     "quantify_matrix_corrected",
+    "read_joint",
     "read_kfactors",
     "read_quant",
     "read_reliability",
     "validate_reliability",
+    "write_joint",
     "write_kfactors",
     "write_quant",
     "write_reliability",

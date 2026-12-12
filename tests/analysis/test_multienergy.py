@@ -78,6 +78,39 @@ def test_joint_known_response_recovers_truth_and_marks_status():
     assert _ratio(r.wt_percent_element, "Fe", "Si") == pytest.approx(true_fe_si, rel=0.05)
 
 
+def test_joint_result_records_acquisition_energies():
+    obsA = AcquisitionObservation(4.6, _fwd(["Si", "K", "Ca"], 4.6, 1.0), "lowE")
+    obsB = AcquisitionObservation(13.55, _fwd(["Si", "K", "Ca", "Ti", "Fe"], 13.55, 2.0), "highE",
+                                  relative_response=2.0)
+    r = quantify_joint([obsA, obsB], ELS, reference="Ca", rules=RULES)
+    assert r.acquisition_energies == {"lowE": 4.6, "highE": 13.55}
+
+
+def test_joint_result_save_load_identifies_acquisitions_and_energies(tmp_path):
+    from axiomm.analysis.quant.io import read_joint, write_joint
+    obsA = AcquisitionObservation(4.6, _fwd(["Si", "K", "Ca"], 4.6, 1.0), "lowE")
+    obsB = AcquisitionObservation(13.55, _fwd(["Si", "K", "Ca", "Ti", "Fe"], 13.55, 2.0), "highE",
+                                  relative_response=2.0)
+    r = quantify_joint([obsA, obsB], ELS, reference="Ca", rules=RULES)
+    write_joint(r, tmp_path, "sample")
+    back = read_joint(tmp_path, "sample")
+    assert back.acquisition_energies == {"lowE": 4.6, "highE": 13.55}
+    assert back.reference_acquisition == r.reference_acquisition
+    assert back.n_acquisitions == 2
+    assert back.ratio_status["Fe/Si"] == r.ratio_status["Fe/Si"]
+    assert back.ratio_value.get("Fe/Si") == pytest.approx(r.ratio_value.get("Fe/Si"))
+
+
+def test_joint_result_records_three_energies():
+    a1 = AcquisitionObservation(4.6, _fwd(["Si", "K", "Ca"], 4.6, 1.0), "e1")
+    a2 = AcquisitionObservation(9.0, _fwd(["Si", "Ca", "Ti"], 9.0, 1.5), "e2", relative_response=1.5)
+    a3 = AcquisitionObservation(13.55, _fwd(["Si", "Ca", "Ti", "Fe"], 13.55, 2.0), "e3",
+                                relative_response=2.0)
+    r = quantify_joint([a1, a2, a3], ELS, reference="Ca", rules=RULES)
+    assert r.acquisition_energies == {"e1": 4.6, "e2": 9.0, "e3": 13.55}
+    assert r.n_acquisitions == 3
+
+
 def test_joint_overlap_line_fixes_unknown_scale():
     # Ca is measured in both acquisitions; its shared value fixes the (unknown) cross-energy scale.
     obsA = AcquisitionObservation(4.6, _fwd(["Si", "K", "Ca"], 4.6, 1.0), "lowE")
