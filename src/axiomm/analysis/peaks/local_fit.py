@@ -190,13 +190,20 @@ class LocalFitConfig:
         return self.escape_correction and (self.escape_ratio_fn is not None or self.escape_fraction > 0.0)
 
 
-def _fit_window(x, y, center, sig, window_sigma, bin_kev, *, shot_var=None, gross_value=None,
-                escape_models=None, escape_cal_rel=0.0):
+def _fit_window(x, y, center, sig, window_sigma, bin_kev, *, sat_terms=None, shot_var=None,
+                gross_value=None, escape_models=None, escape_cal_rel=0.0):
     """Fit a fixed-centre fixed-sigma Gaussian + local linear background to one window.
 
     Returns ``(net, gross, bg_at_center, net_sigma, scale)``. ``y`` is the (possibly
     escape-subtracted, SIGNED) counts over the window ``x``. The optional hooks are used only by
     the escape pass and leave the default path byte-identical:
+
+    * ``sat_terms`` — ``[(sat_center_i, sat_sig_i, area_ratio_i), ...]`` physics satellites (e.g. a
+      Kbeta line) whose AREA is tied to the main line by ``area_ratio_i``. They enter the SAME fitted
+      amplitude as one combined peak-shape column, so an unmodelled satellite can no longer tilt the
+      local background or inflate the main net. The reported ``net`` stays the MAIN line's windowed
+      area (``amp * scale``); satellites are modelled, not reported. ``None`` (default) is the plain
+      single-Gaussian fit, byte-identical to before.
 
     * ``shot_var`` — per-channel Poisson variance to use for the shot-noise term. The default
       (``None``) uses ``max(model_i, 1)`` as always; the escape pass passes the ORIGINAL count
@@ -211,7 +218,16 @@ def _fit_window(x, y, center, sig, window_sigma, bin_kev, *, shot_var=None, gros
       parent counting-noise terms stay INDEPENDENT — ``sum_i p_i^2 * parent_rel_i^2``.
     """
     g = np.exp(-0.5 * ((x - center) / sig) ** 2)
-    design = np.column_stack([g, (x - center), np.ones_like(x)])
+    # Peak-shape column: the unit-height main Gaussian, plus any physics satellites tied by AREA
+    # ratio. A satellite's unit-height Gaussian is weighted by area_ratio * (sig / sat_sig) so that
+    # its AREA (not its height) is area_ratio times the main line's; the fitted amplitude ``amp``
+    # therefore stays the MAIN line's peak height and ``net = amp * scale`` is unchanged in meaning.
+    peak = g
+    if sat_terms:
+        for sat_center, sat_sig, area_ratio in sat_terms:
+            peak = peak + float(area_ratio) * (sig / float(sat_sig)) * np.exp(
+                -0.5 * ((x - float(sat_center)) / float(sat_sig)) ** 2)
+    design = np.column_stack([peak, (x - center), np.ones_like(x)])
     coef, *_ = np.linalg.lstsq(design, y, rcond=None)
     amp = float(coef[0])
     # reported per-channel background at the centre (informational; the net comes from amp).
@@ -262,12 +278,26 @@ class LocalFitMeasurer:
     def __init__(self, config: LocalFitConfig | None = None) -> None:
         self.config = config or LocalFitConfig()
 
-    def measure(self, spectrum, energy_axis, line_energies) -> PeakMeasurementSet:
+    def measure(self, spectrum, energy_axis, line_energies, *,
+                satellites=None) -> PeakMeasurementSet:
+        """Measure net areas for the requested lines.
+
+        ``satellites`` (optional) maps a line label to a sequence of ``(satellite_energy_kev,
+        area_ratio)`` pairs — physics companion lines (e.g. a Kbeta) whose AREA is a fixed fraction
+        of that line's. When supplied, the fit window is extended to enclose the satellites and they
+        are modelled jointly (amplitude tied by ``area_ratio``, width from the same resolution
+        model), so a companion line that clips the window edge can no longer tilt the local
+        background or bias the reported net. The reported ``net`` is still the MAIN line's windowed
+        area; satellites are modelled, not reported. Omitting ``satellites`` (the default) is the
+        plain single-Gaussian fit and is byte-identical to before. The ratios/energies are supplied
+        by the CALLER (e.g. from xraylib) — the fitter stays element- and physics-agnostic.
+        """
         spec = np.asarray(spectrum, dtype=float)
         if spec.ndim != 1:
             raise PayloadValidationError(f"spectrum must be 1-D; got shape {spec.shape}.")
         if not np.all(np.isfinite(spec)):
             raise PayloadValidationError("spectrum contains non-finite values.")
+        satellites = satellites or {}
 
         energy = resolve_energy_axis(energy_axis, spec.size)
         cfg = self.config
@@ -292,7 +322,18 @@ class LocalFitMeasurer:
 
             sig = cfg.sigma(center)
             w = cfg.window_sigma * sig
-            mask = (energy >= center - w) & (energy <= center + w)
+            lo, hi = center - w, center + w
+            # resolve satellites for this line and extend the window to enclose them, so a companion
+            # line near/just past the main window edge is fully captured and modelled (not left to
+            # tilt the local background).
+            sat_terms = []
+            for sat_e, sat_ratio in satellites.get(label, ()):  # (energy_kev, area_ratio)
+                sat_e = float(sat_e)
+                sat_sig = cfg.sigma(sat_e)
+                sat_terms.append((sat_e, sat_sig, float(sat_ratio)))
+                lo = min(lo, sat_e - cfg.window_sigma * sat_sig)
+                hi = max(hi, sat_e + cfg.window_sigma * sat_sig)
+            mask = (energy >= lo) & (energy <= hi)
             n_peak = int(mask.sum())
             if n_peak < 4:
                 # too few channels to fit the 3-parameter local model: explicit UNAVAILABLE /
@@ -308,7 +349,7 @@ class LocalFitMeasurer:
             x = energy[mask]
             y = spec[mask]
             net, gross, bg_at_center, net_sigma, scale, reduced_chi2 = _fit_window(
-                x, y, center, sig, cfg.window_sigma, bin_kev)
+                x, y, center, sig, cfg.window_sigma, bin_kev, sat_terms=sat_terms or None)
             detection = _grade(net, net_sigma, cfg.detection_z)
             net_sigma_expanded, regime = _assess_uncertainty(
                 net_sigma, reduced_chi2, cfg.chi2_regime_threshold)
@@ -324,10 +365,15 @@ class LocalFitMeasurer:
             self._apply_escape_correction(spec, energy, bin_kev, cfg, measurements,
                                           fit_state, diagnostics)
 
+        sat_modelled = {str(k): len(tuple(v)) for k, v in satellites.items() if v}
         provenance = AnalysisProvenance(
             tool="peaks", backend=self.name,
             params={"noise_kev": cfg.noise_kev, "fano": cfg.fano, "eps_kev": cfg.eps_kev,
                     "window_sigma": cfg.window_sigma, "detection_z": cfg.detection_z,
+                    "satellites_modelled": sat_modelled,
+                    "satellite_model": "area-tied physics companion lines (e.g. Kbeta) jointly fitted "
+                    "with the main line; reported net is the main line's windowed area" if sat_modelled
+                    else "none (plain single-Gaussian fit)",
                     "chi2_regime_threshold": cfg.chi2_regime_threshold,
                     "uncertainty_regime_criterion": "fit diagnostic (not an area-accuracy verdict): "
                     "window reduced chi^2 <= chi2_regime_threshold => counting_limited (residual "

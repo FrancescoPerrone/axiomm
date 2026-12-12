@@ -505,3 +505,58 @@ def test_calibrate_detector_resolution_rejects_duplicate_energy():
     with pytest.raises(PayloadValidationError, match="DISTINCT energies"):
         calibrate_detector_resolution(y, _Ax(y.size, gain, 0.0),
                                       {"Fe_a": 6.404, "Fe_b": 6.404}, min_snr=8.0)
+
+
+def _main_plus_satellite(main_e=2.307, sat_e=2.464, main_area=2.0e5, ratio=0.11,
+                         gain=0.01, nch=1200):
+    """A main line with an unmodelled companion (Kbeta-like) sitting just past the +/-2.5 sigma
+    window edge on a curved continuum — the configuration that tilts the local background."""
+    e = gain * np.arange(nch)
+    y = 4.0e4 * np.exp(-e / 3.0) + 2.0e3
+    for cen, area in ((main_e, main_area), (sat_e, main_area * ratio)):
+        s = _sigma(cen)
+        y = y + area * np.exp(-0.5 * ((e - cen) / s) ** 2) / (s * math.sqrt(2 * math.pi)) * gain
+    return y, e, gain, main_area
+
+
+def test_satellites_default_is_byte_identical():
+    """Omitting satellites, or passing an empty mapping, is the plain single-Gaussian fit."""
+    y, _e, gain, _ = _main_plus_satellite()
+    ax = _Ax(y.size, gain, 0.0)
+    lines = {"S": 2.307}
+    a = LocalFitMeasurer().measure(y, ax, dict(lines))
+    b = LocalFitMeasurer().measure(y, ax, dict(lines), satellites={})
+    c = LocalFitMeasurer().measure(y, ax, dict(lines), satellites={"S": []})
+    assert a.measurements[0].net == b.measurements[0].net == c.measurements[0].net
+    assert a.measurements[0].net_sigma == b.measurements[0].net_sigma
+
+
+def test_satellite_removes_edge_clip_contamination():
+    """An area-tied companion line removes the bias a window-edge satellite induces on the main net,
+    while a well-fitting plain fit (low reduced chi^2) hides that bias."""
+    y, _e, gain, truth = _main_plus_satellite()
+    ax = _Ax(y.size, gain, 0.0)
+    lines = {"S": 2.307}
+    frac = math.erf(2.5 / math.sqrt(2.0))             # windowed-area fraction the net reports
+    plain = LocalFitMeasurer().measure(y, ax, dict(lines)).measurements[0]
+    sat = LocalFitMeasurer().measure(
+        y, ax, dict(lines), satellites={"S": [(2.464, 0.11)]}).measurements[0]
+    bias_plain = abs(plain.net - truth * frac) / (truth * frac)
+    bias_sat = abs(sat.net - truth * frac) / (truth * frac)
+    # the plain fit is biased low by the clipped companion, yet looks acceptable (low reduced chi^2)
+    assert bias_plain > 0.02
+    assert plain.fit_reduced_chi2 < 2.0
+    # modelling the companion more than halves the bias
+    assert bias_sat < 0.5 * bias_plain
+
+
+def test_satellites_recorded_in_provenance():
+    y, _e, gain, _ = _main_plus_satellite()
+    ax = _Ax(y.size, gain, 0.0)
+    res = LocalFitMeasurer().measure(y, ax, {"S": 2.307}, satellites={"S": [(2.464, 0.11)]})
+    assert res.provenance.params["satellites_modelled"] == {"S": 1}
+    assert "area-tied" in res.provenance.params["satellite_model"]
+    # with none modelled the provenance says so
+    res0 = LocalFitMeasurer().measure(y, ax, {"S": 2.307})
+    assert res0.provenance.params["satellites_modelled"] == {}
+    assert res0.provenance.params["satellite_model"].startswith("none")
