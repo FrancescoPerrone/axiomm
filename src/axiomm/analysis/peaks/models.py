@@ -26,13 +26,17 @@ def _is_int(value: object) -> bool:
 DETECTION_STATUSES: frozenset[str] = frozenset(
     {"detected", "below_detection", "measured_zero", "unavailable", "unknown"})
 
-#: How much of the reported area uncertainty the fit can vouch for, from the window goodness of fit.
+#: A FIT DIAGNOSTIC from the window goodness of fit — NOT a guarantee that the area is accurate or
+#: that ``net_sigma`` covers the true area. A model can fit a window well (residual ~ counting noise)
+#: and still return a biased area, because a smooth systematic the window cannot resolve (an
+#: unmodelled satellite or continuum curvature under the line, a calibration offset) leaves little
+#: residual signature. So the regime bounds what the RESIDUAL reveals, not what the area is worth.
 #: ``counting_limited`` — the window residual is consistent with counting statistics (reduced chi^2
-#:     at or below the configured threshold): ``net_sigma`` is the dominant uncertainty and the
-#:     1-sigma interval is usable as a total-area confidence interval;
+#:     at or below the configured threshold): the fit reveals NO unmodelled structure. This does NOT
+#:     certify the area; it only says ``net_sigma`` is not contradicted by the residual.
 #: ``model_limited`` — the residual shows structure beyond counting noise (reduced chi^2 above the
-#:     threshold: line-shape, background or calibration mismatch): ``net_sigma`` UNDERSTATES the total
-#:     area uncertainty, so treat it as a lower bound and prefer ``net_sigma_expanded``;
+#:     threshold: line-shape, overlap, background or calibration mismatch): ``net_sigma`` certainly
+#:     UNDERSTATES the total area uncertainty; prefer ``net_sigma_expanded`` as a (still partial) floor.
 #: ``undetermined`` — no uncertainty or no goodness-of-fit was assessed (the frozen net-intensity
 #:     extractor, a hand-built measurement, or a line that could not be fitted).
 UNCERTAINTY_REGIMES: frozenset[str] = frozenset(
@@ -66,19 +70,25 @@ class PeakMeasurement:
     background: float   # per-channel background under the peak
     n_channels: int     # channels in the peak window
     in_range: bool      # was the line inside the axis span
-    net_sigma: float | None = None   # 1-sigma COUNTING-statistics uncertainty on net, or None
+    #: 1-sigma COUNTING-statistics uncertainty on ``net`` (Poisson, propagated through the fit), or
+    #: ``None``. It is the random run-to-run scatter ONLY: it does NOT include line-shape, background,
+    #: overlap or calibration (model) uncertainty, so it is a LOWER BOUND on the total area
+    #: uncertainty. At high counts it can be far smaller than a reproducible model bias.
+    net_sigma: float | None = None
     detection: str = "unknown"       # evidence grade; one of DETECTION_STATUSES
     #: Reduced chi^2 of the fit over the peak window (model vs data, per-channel Poisson variance),
-    #: or ``None`` when no fit residual was assessed. A value near 1 means the residual is consistent
-    #: with counting noise; a value well above 1 means unmodelled structure (line shape / background /
-    #: calibration). It is a MODEL-ADEQUACY statistic, not a second area.
+    #: or ``None``. A FIT DIAGNOSTIC: ~1 means the residual is consistent with counting noise; well
+    #: above 1 means the window shows unmodelled structure. A value near 1 does NOT prove the area is
+    #: unbiased — a smooth systematic the window cannot resolve leaves the residual flat. Not a second
+    #: area.
     fit_reduced_chi2: float | None = None
     #: Expanded 1-sigma area uncertainty: ``net_sigma * sqrt(max(fit_reduced_chi2, 1))`` — the standard
     #: least-squares covariance rescaling, computed per fit from its OWN residual (not a blanket
-    #: multiplier, not a specimen-specific correction). It folds the residual DISPERSION beyond
-    #: counting noise (line-shape / background / response mismatch) into the interval; it does NOT
-    #: capture a reproducible calibration BIAS. ``None`` when no uncertainty/goodness-of-fit exists.
-    #: Never below ``net_sigma``.
+    #: multiplier, not a specimen-specific correction). It inflates ``net_sigma`` for the misfit the
+    #: window CAN see (visible line-shape / background / overlap structure); it does NOT capture a bias
+    #: from a model that fits well yet is wrong, nor calibration. It is a partial floor on the total
+    #: uncertainty, NOT a calibrated total. ``None`` when no uncertainty/goodness-of-fit exists; never
+    #: below ``net_sigma``.
     net_sigma_expanded: float | None = None
     #: Which uncertainty the interval can vouch for (see :data:`UNCERTAINTY_REGIMES`); defaults to
     #: ``"undetermined"`` so an unassessed measurement is explicitly ungraded, not silently trusted.

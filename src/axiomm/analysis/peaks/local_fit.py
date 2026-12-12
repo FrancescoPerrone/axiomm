@@ -63,15 +63,18 @@ def _grade(net: float, net_sigma: float, z: float) -> str:
 
 
 def _assess_uncertainty(net_sigma, reduced_chi2, threshold):
-    """Expanded 1-sigma area uncertainty and usability regime from the window goodness of fit.
+    """Expanded 1-sigma area uncertainty and FIT-DIAGNOSTIC regime from the window goodness of fit.
 
     ``net_sigma`` stays the COUNTING-statistics sigma. The expanded sigma is the standard
     least-squares covariance rescaling ``net_sigma * sqrt(max(reduced_chi2, 1))`` — computed per fit
     from its OWN residual, so it is neither a blanket multiplier nor a specimen-specific correction.
-    It captures residual DISPERSION beyond counting noise (line-shape, background, response mismatch)
-    but NOT a reproducible calibration bias. The regime is ``counting_limited`` when the residual is
-    consistent with counting noise (reduced_chi2 <= threshold) and ``model_limited`` above it;
-    ``undetermined`` when no sigma or no goodness-of-fit is available.
+    It inflates ``net_sigma`` for residual DISPERSION the window CAN see (line-shape, background,
+    overlap) but NOT for a bias left by a model that fits well yet is wrong, nor for calibration. The
+    regime is a diagnostic of the residual, NOT a verdict on area accuracy: ``counting_limited`` when
+    the residual is consistent with counting noise (reduced_chi2 <= threshold) — the fit reveals no
+    unmodelled structure, which does not certify the area — and ``model_limited`` above it, where the
+    counting ``net_sigma`` certainly understates the total uncertainty; ``undetermined`` when no sigma
+    or no goodness-of-fit is available.
 
     Returns ``(net_sigma_expanded, regime)``.
     """
@@ -116,8 +119,9 @@ class LocalFitConfig:
     detection_z: float = 3.0
     #: Window reduced-chi^2 above which a fit's uncertainty regime is graded ``model_limited`` (the
     #: residual shows structure beyond counting noise, so the counting ``net_sigma`` understates the
-    #: total area uncertainty). At or below it the fit is ``counting_limited`` and the 1-sigma interval
-    #: is usable as a total-area CI. 2.0 is a conventional "fit clearly worse than counting noise"
+    #: total area uncertainty). At or below it the fit is ``counting_limited``: the residual reveals no
+    #: unmodelled structure — this does NOT certify the area, only that ``net_sigma`` is not
+    #: contradicted by the residual. 2.0 is a conventional "fit clearly worse than counting noise"
     #: boundary; it is configuration, not a baked constant, and is recorded in provenance. Changing it
     #: only re-labels the regime and rescales nothing — the expanded sigma is continuous in reduced
     #: chi^2 and independent of this threshold.
@@ -325,10 +329,11 @@ class LocalFitMeasurer:
             params={"noise_kev": cfg.noise_kev, "fano": cfg.fano, "eps_kev": cfg.eps_kev,
                     "window_sigma": cfg.window_sigma, "detection_z": cfg.detection_z,
                     "chi2_regime_threshold": cfg.chi2_regime_threshold,
-                    "uncertainty_regime_criterion": "window reduced chi^2 <= chi2_regime_threshold => "
-                    "counting_limited (net_sigma usable as a total-area CI); above => model_limited "
+                    "uncertainty_regime_criterion": "fit diagnostic (not an area-accuracy verdict): "
+                    "window reduced chi^2 <= chi2_regime_threshold => counting_limited (residual "
+                    "consistent with counting noise; does NOT certify the area); above => model_limited "
                     "(net_sigma understates total area uncertainty; use net_sigma_expanded = "
-                    "net_sigma * sqrt(max(reduced_chi2, 1)) as a floor). net_sigma stays counting-only.",
+                    "net_sigma * sqrt(max(reduced_chi2, 1)) as a partial floor). net_sigma stays counting-only.",
                     "escape_correction": cfg.escape_correction,
                     "escape_ratio": ("calibrated_fn" if cfg.escape_ratio_fn is not None
                                      else cfg.escape_fraction),

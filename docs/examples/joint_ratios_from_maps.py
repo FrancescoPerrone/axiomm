@@ -148,10 +148,14 @@ def main() -> int:
             reportable.append((r, result.ratio_value.get(r), result.ratio_rel_sigma.get(r)))
         else:
             withheld.append((r, status))
-    print("   REPORTABLE ratios (value, relative 1-sigma):")
+    print("   REPORTABLE ratios (value, relative 1-sigma — COUNTING statistics only):")
     for r, v, rs in reportable:
         rs_txt = f"±{100 * rs:.1f}%" if rs is not None else "uncertainty: unavailable"
         print(f"     {r:>7} = {v:.4g}   ({rs_txt})")
+    print("     NB: the quoted +/- is propagated from counting net_sigma ONLY. It does NOT include")
+    print("         line-shape / background / calibration (model) uncertainty, which is unquantified")
+    print("         here, so it is a LOWER BOUND on the true ratio uncertainty, not a total. Check")
+    print("         each line's uncertainty_regime (above): 'model_limited' means even that is a floor.")
     print("   WITHHELD ratios (with the reason the user can see):")
     for r, why in withheld:
         print(f"     {r:>7} : {why}")

@@ -209,9 +209,11 @@ class LineReadiness:
     usable: bool                        # eligible AND detected (net usable for this line)
     inconsistency: str | None           # "detected_below_edge" when detected yet not eligible
     reason: str
-    #: PeakMeasurement.uncertainty_regime for this line's fit (reporting only; does NOT change
-    #: eligibility, detection or withholding). "model_limited" warns that the quoted net_sigma
-    #: understates the total area uncertainty; "undetermined" when not measured/assessed.
+    #: PeakMeasurement.uncertainty_regime for this line's fit — a FIT DIAGNOSTIC (reporting only; does
+    #: NOT change eligibility, detection or withholding). "model_limited" means the window residual
+    #: shows structure, so the quoted net_sigma understates the total area uncertainty. "counting_limited"
+    #: means the residual is consistent with counting noise; it does NOT certify the area (a well-fitting
+    #: model can still be biased). "undetermined" when not measured/assessed.
     uncertainty_regime: str = "undetermined"
 
 

@@ -33,11 +33,20 @@ Status legend: **API** = implemented + tested in the package; **UI** = deferred 
   `net_sigma`), `PeakMeasurement.uncertainty_regime` ∈ `UNCERTAINTY_REGIMES` = {counting_limited,
   model_limited, undetermined}. `net_sigma` stays counting-only, so detection, ratios and withholding
   are unchanged — this is an added uncertainty read-out, not a re-weighting.
+- **What each uncertainty includes (state wherever it is shown):** `net_sigma` = counting statistics
+  ONLY (random scatter); it excludes line-shape, background, overlap and calibration, so it is a LOWER
+  BOUND on the total area uncertainty. `net_sigma_expanded` inflates it for the misfit the window can
+  SEE; it still omits a bias from a well-fitting-but-wrong model and calibration, so it is a partial
+  floor, not a calibrated total. `uncertainty_regime` is a FIT DIAGNOSTIC, not an accuracy verdict —
+  `counting_limited` means only that the residual is consistent with counting noise (a well-fitting
+  model can still be biased, e.g. the sulfur counterexample in the audit).
 - **Intended UI representation (deferred):** the per-line net ± σ chip shows the **counting** σ by
-  default; when the regime is `model_limited`, mark the interval as a floor (e.g. a "⚠ model-limited"
-  tag or a hatched extension out to `net_sigma_expanded`) with the window reduced-χ² on hover, so a
-  user sees when the quoted interval understates the total area uncertainty. `counting_limited`
-  renders as a plain interval; `undetermined` carries no interval claim.
+  default, labelled as counting-only (not a total-uncertainty interval); when the regime is
+  `model_limited`, mark the interval as a floor (e.g. a "⚠ model-limited" tag or a hatched extension
+  out to `net_sigma_expanded`) with the window reduced-χ² on hover. `counting_limited` renders as a
+  plain counting interval WITHOUT implying the area is accurate; `undetermined` carries no interval
+  claim. A propagated ratio uncertainty (e.g. "±0.1%") is likewise counting-only and must be labelled
+  so when model uncertainty is unquantified.
 - **Verification criterion:** a clean Gaussian + counting noise is `counting_limited` with
   `net_sigma_expanded ≈ net_sigma`; a peak with an unmodelled low-energy tail at high counts is
   `model_limited` with `fit_reduced_chi2 > threshold` and `net_sigma_expanded > net_sigma`.
