@@ -44,25 +44,44 @@ def measure_cluster_means(
     line_energies: Mapping[str, float],
     *,
     measurer: PeakMeasurer,
+    channel_variance=None,
 ) -> tuple[PeakMeasurementSet, ...]:
-    """Measure peaks for each cluster mean, stamping the cluster id."""
+    """Measure peaks for each cluster mean, stamping the cluster id.
+
+    ``channel_variance`` (optional) is a per-cluster per-channel variance array aligned row-for-row to
+    ``means.means`` (same ``cluster_ids`` order). When given and the measurer's ``measure`` accepts a
+    ``channel_variance`` keyword, each cluster's row is passed so ``net_sigma`` is the standard
+    uncertainty of the aggregated intensity on its own basis (not Poisson-on-value). Measurers without
+    that keyword (the frozen net-intensity backend) ignore it.
+    """
+    import inspect
+
     matrix = np.asarray(means.means)
     ids = np.asarray(means.cluster_ids)
+    supports_cv = (channel_variance is not None
+                   and "channel_variance" in inspect.signature(measurer.measure).parameters)
+    cv = np.asarray(channel_variance) if channel_variance is not None else None
     results = []
     for i in range(matrix.shape[0]):
-        measured = measurer.measure(matrix[i], energy_axis, line_energies)
+        if supports_cv:
+            measured = measurer.measure(matrix[i], energy_axis, line_energies,
+                                        channel_variance=cv[i])
+        else:
+            measured = measurer.measure(matrix[i], energy_axis, line_energies)
         measured.cluster_id = int(ids[i])
         results.append(measured)
     return tuple(results)
 
 
-def measure_peaks(means, energy_axis, reference=None, *, lines=None, measurer=None):
+def measure_peaks(means, energy_axis, reference=None, *, lines=None, measurer=None,
+                  channel_variance=None):
     """Measure per-cluster peaks, deriving the line list from a reference.
 
     The sensible-default wrapper over :func:`measure_cluster_means`: when ``lines``
     is not given, the ``reference``'s in-range cations (structural elements such as
     O excluded) supply the line energies — so callers do not hand-build the map —
-    and a :class:`NetIntensityMeasurer` is used unless one is passed.
+    and a :class:`NetIntensityMeasurer` is used unless one is passed. ``channel_variance``
+    (optional) is forwarded to :func:`measure_cluster_means`.
     """
     if lines is None:
         if reference is None:
@@ -75,7 +94,9 @@ def measure_peaks(means, energy_axis, reference=None, *, lines=None, measurer=No
         from axiomm.analysis.peaks.energy import resolve_energy_axis
         grid = resolve_energy_axis(energy_axis, int(energy_axis.size))
         lines = reference.line_energies(reference.cations_in_range(float(grid[0]), float(grid[-1])))
-    return measure_cluster_means(means, energy_axis, lines, measurer=measurer or NetIntensityMeasurer())
+    return measure_cluster_means(means, energy_axis, lines,
+                                 measurer=measurer or NetIntensityMeasurer(),
+                                 channel_variance=channel_variance)
 
 
 __all__ = [
