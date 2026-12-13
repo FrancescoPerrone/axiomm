@@ -22,6 +22,35 @@ Status legend: **API** = implemented + tested in the package; **UI** = deferred 
   `detection` is `below_detection`/`measured_zero` (never `detected`) and its raw `net` is
   unchanged by the grade. (`tests/analysis/test_local_fit.py::test_local_fit_grades_evidence_and_reports_uncertainty`.)
 
+## 1a2. Cluster-aggregation counting basis (QI01/QI02 repair)
+- **API entry points:** `axiomm.analysis.clustering.compute_cluster_counting_basis(result, raw_source,
+  *, valid_mask, correction_factors)` → `ClusterCountingBasis(photon_sums, counting_variance,
+  pixel_counts, correction_factors_uniform, …)`; `LocalFitMeasurer.measure(..., channel_variance=)`;
+  `measure_peaks/measure_cluster_means(..., channel_variance=)`. Wired in the corrected pipeline quant
+  path and the fused counting screen.
+- **What each quantity means (state wherever shown):**
+  - **Detection** is graded on the RAW SUMMED photons `Σ_r X_r` over the cluster's valid pixels
+    (Poisson), so aggregating M pixels raises detection significance by √M (previously graded on the
+    per-pixel mean, which discarded that √M — a conservative under-detection).
+    `PeakMeasurement.detection_significance` carries that raw-count `net/net_sigma` EXPLICITLY, kept
+    separate from `net_sigma`.
+  - **`net_sigma`** is the 1-sigma of the REPORTED (normalised / corrected-mean) `net` on its OWN
+    basis: the counting variance `Σ_r a_r² λ_r / M²` (estimated `λ_r = X_r`) propagated through the
+    fit, where `a_r` is the known per-pixel correction factor (`median/divisor`). So `net_sigma/net`
+    is a valid relative uncertainty and is never a raw-count sigma divided by a normalised net.
+  - **Excluded, kept identifiable:** `net_sigma` does NOT include the uncertainty of the correction
+    factors `a_r` themselves (monitor/detector); when those have a known uncertainty it must be
+    carried separately, not folded in. A shared monitor cancels in a within-acquisition ratio; a
+    cross-acquisition ratio carries the monitor cross-calibration.
+- **Direct-spectrum behaviour unchanged:** with no aggregation / no `channel_variance`, the extractor
+  is byte-identical (Poisson-on-value); the public single-spectrum API and saved files are unaffected.
+- **Verification criterion:** a sum and a correctly-represented mean of the same photons give the same
+  area and counting significance after unit conversion; significance grows as √M as independent pixels
+  are added; `counting_variance = Σ_r a_r² X_r / M²` for unequal `a_r`.
+  (`tests/analysis/test_clustering_means.py::test_counting_basis_*`,
+  `tests/analysis/test_local_fit.py::test_channel_variance_*`, the installed demo
+  `docs/examples/cluster_counting_basis.py`.)
+
 ## 1b. Area-uncertainty regime (counting vs model-limited)
 - **API entry point:** `LocalFitMeasurer.measure(...)` populates it on every fitted `PeakMeasurement`;
   surfaced in the readiness report per line (`LineReadiness.uncertainty_regime`,
