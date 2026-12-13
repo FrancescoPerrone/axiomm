@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, v1-composition-rules]
   pull_request:
-    branches: [main]
+    branches: [main, v1-composition-rules]
 
 concurrency:
   group: ci-${{ github.ref }}

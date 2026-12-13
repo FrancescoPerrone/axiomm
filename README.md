@@ -6,7 +6,7 @@
 </p>
 
 <p align="left">
-  <img src="https://img.shields.io/badge/tests-1138%20passing-brightgreen" alt="Tests: 1138 passing">
+  <a href="https://github.com/FrancescoPerrone/axiomm/actions/workflows/ci.yml"><img src="https://github.com/FrancescoPerrone/axiomm/actions/workflows/ci.yml/badge.svg?branch=v1-composition-rules" alt="CI (v1-composition-rules)"></a>
   <img src="https://img.shields.io/badge/python-3.10%2B-blue" alt="Python 3.10+">
   <img src="https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-informational" alt="License: PolyForm Noncommercial 1.0.0">
   <img src="https://img.shields.io/badge/status-pre--alpha-orange" alt="Status: pre-alpha">
@@ -71,18 +71,29 @@ from axiomm import (
 )
 ```
 
-**Uncertainty and detection are first-class.** Every `PeakMeasurement` returned by
-the extractor carries the statistics needed to judge a line, each on its correct
-basis:
+**Uncertainty and detection are first-class.** On the matrix-corrected path the
+**local-fit extractor** (`LocalFitMeasurer`) populates these fields on every
+`PeakMeasurement`, each on its correct basis:
 
-- **`net`** — the reported line intensity — and **`net_sigma`**, its 1-sigma
-  **counting** standard uncertainty on the *reported* basis (a lower bound: counting
-  statistics only — it excludes line-shape, background, and calibration).
-  `net_sigma_expanded` and `uncertainty_regime` flag when the window misfit says the
-  counting σ is not the whole story.
+- **`net`** — the reported line intensity — and **`net_sigma`**, its **estimated
+  counting standard uncertainty** on the *reported* basis: a lower bound from counting
+  statistics only (it excludes line-shape, background, and calibration) and conditional
+  on the correction factors actually applied to the net.
+- **`net_sigma_expanded`** and **`uncertainty_regime`** — `net_sigma_expanded` is a
+  **residual-scaled fit diagnostic** (the counting σ rescaled by the window's reduced
+  χ²); `uncertainty_regime` names whether window misfit, not counting, dominates.
 - **`detection`** and **`detection_significance`** — whether the line is detected,
   graded on the **raw summed photons** over a cluster's valid pixels, so aggregating
   *M* pixels contributes its full √*M* of evidence (never the per-pixel mean).
+  `detection_significance` is the summed-photon net/σ, kept distinct from `net_sigma`.
+
+A field reads as **unavailable** (`None`) when its input is missing: `net_sigma` when no
+per-channel variance is supplied, `detection_significance` when no summed-photon basis is
+passed, and the whole family is `None` on the default net-window / uncorrected path, which
+is left byte-for-byte unchanged. The **net-intensity (area) estimator is unchanged** by
+this repair; but because detection is now graded on the summed photons, a line previously
+withheld can be **admitted into the matrix reconstruction**, which can change the inferred
+composition.
 
 For cluster-aggregated work the summed-photon counts and the corrected-mean counting
 variance are exposed directly, so the extractor reports `net_sigma` on the right basis:
@@ -92,7 +103,8 @@ from axiomm.analysis.clustering import compute_cluster_counting_basis
 from axiomm.analysis.peaks import measure_peaks, LocalFitMeasurer
 
 basis = compute_cluster_counting_basis(clustering, raw_payload)   # photon_sums + counting_variance per cluster
-peaks = measure_peaks(means, energy_axis, lines,
+peaks = measure_peaks(means, energy_axis,                         # third positional arg is `reference`
+                      lines=lines,                                # line map passed by keyword
                       measurer=LocalFitMeasurer(),
                       channel_variance=basis.counting_variance)    # net_sigma on the reported basis
 ```
@@ -478,6 +490,11 @@ If you intend to develop or run the test suite:
 ```bash
 pytest
 ```
+
+At the counting-basis repair baseline (commit `51e33ce`) the suite ran **1,138 passed,
+2 skipped, 4 deselected** locally; CI then runs `ruff check` plus the pytest matrix on
+Python 3.10 / 3.11 / 3.12 (the CI badge above reflects the live result on
+`v1-composition-rules`).
 
 ## Documentation
 
