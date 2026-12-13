@@ -560,3 +560,37 @@ def test_satellites_recorded_in_provenance():
     res0 = LocalFitMeasurer().measure(y, ax, {"S": 2.307})
     assert res0.provenance.params["satellites_modelled"] == {}
     assert res0.provenance.params["satellite_model"].startswith("none")
+
+
+def test_channel_variance_default_is_byte_identical():
+    """Omitting channel_variance is the plain Poisson-on-value fit, unchanged."""
+    y, _e, gain = _two_line_spectrum()
+    lines = {"Si": 1.740, "Fe": 6.404}
+    ax = _Ax(y.size, gain, 0.0)
+    a = LocalFitMeasurer().measure(y, ax, lines).measurements
+    b = LocalFitMeasurer().measure(y, ax, lines, channel_variance=None).measurements
+    for ma, mb in zip(a, b, strict=True):
+        assert ma.net == mb.net and ma.net_sigma == mb.net_sigma
+
+
+def test_channel_variance_scales_net_sigma_not_net():
+    """A provided per-channel variance sets net_sigma; net (the reported area) is unchanged.
+    Scaling the variance by k scales net_sigma by sqrt(k)."""
+    y, _e, gain = _two_line_spectrum()
+    ax = _Ax(y.size, gain, 0.0)
+    lines = {"Fe": 6.404}
+    base_var = np.maximum(y, 1.0)
+    m1 = LocalFitMeasurer().measure(y, ax, lines, channel_variance=base_var).measurements[0]
+    # scaling the provided variance by 9 scales net_sigma by 3 and leaves net (the area) unchanged
+    m9 = LocalFitMeasurer().measure(y, ax, lines, channel_variance=9.0 * base_var).measurements[0]
+    assert m9.net == pytest.approx(m1.net)
+    assert m9.net_sigma == pytest.approx(3.0 * m1.net_sigma, rel=1e-6)
+
+
+def test_channel_variance_validation():
+    y, _e, gain = _two_line_spectrum()
+    ax = _Ax(y.size, gain, 0.0)
+    with pytest.raises(PayloadValidationError):
+        LocalFitMeasurer().measure(y, ax, {"Fe": 6.404}, channel_variance=np.ones(y.size - 1))
+    with pytest.raises(PayloadValidationError):
+        LocalFitMeasurer().measure(y, ax, {"Fe": 6.404}, channel_variance=-np.ones(y.size))

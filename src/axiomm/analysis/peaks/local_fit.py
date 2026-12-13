@@ -279,7 +279,7 @@ class LocalFitMeasurer:
         self.config = config or LocalFitConfig()
 
     def measure(self, spectrum, energy_axis, line_energies, *,
-                satellites=None) -> PeakMeasurementSet:
+                satellites=None, channel_variance=None) -> PeakMeasurementSet:
         """Measure net areas for the requested lines.
 
         ``satellites`` (optional) maps a line label to a sequence of ``(satellite_energy_kev,
@@ -291,6 +291,16 @@ class LocalFitMeasurer:
         area; satellites are modelled, not reported. Omitting ``satellites`` (the default) is the
         plain single-Gaussian fit and is byte-identical to before. The ratios/energies are supplied
         by the CALLER (e.g. from xraylib) — the fitter stays element- and physics-agnostic.
+
+        ``channel_variance`` (optional) is a per-channel variance array (same length as ``spectrum``)
+        to use for the counting uncertainty instead of the default Poisson ``max(value, 1)``. It is
+        how an AGGREGATED spectrum carries the correct counting variance of the quantity it
+        represents: for a cluster mean / corrected mean ``Sum_r a_r X_r / M`` the per-channel variance
+        is ``Sum_r a_r^2 lambda_r / M^2`` (NOT the value), so passing that array makes ``net_sigma``
+        the standard uncertainty of the reported (aggregated) ``net`` rather than treating the
+        aggregate as if it were raw counts. ``None`` (default) is the plain Poisson-on-value fit and
+        is byte-identical to before. It is not combined with the opt-in escape pass (which supplies
+        its own shot variance); supplying both raises.
         """
         spec = np.asarray(spectrum, dtype=float)
         if spec.ndim != 1:
@@ -298,6 +308,19 @@ class LocalFitMeasurer:
         if not np.all(np.isfinite(spec)):
             raise PayloadValidationError("spectrum contains non-finite values.")
         satellites = satellites or {}
+        if channel_variance is not None:
+            channel_variance = np.asarray(channel_variance, dtype=float)
+            if channel_variance.shape != spec.shape:
+                raise PayloadValidationError(
+                    f"channel_variance shape {channel_variance.shape} must match spectrum "
+                    f"shape {spec.shape}.")
+            if not np.all(np.isfinite(channel_variance)) or np.any(channel_variance < 0):
+                raise PayloadValidationError(
+                    "channel_variance must be finite and non-negative.")
+            if self.config._escape_active():
+                raise PayloadValidationError(
+                    "channel_variance cannot be combined with the escape-correction pass "
+                    "(which supplies its own per-channel shot variance).")
 
         energy = resolve_energy_axis(energy_axis, spec.size)
         cfg = self.config
@@ -348,8 +371,10 @@ class LocalFitMeasurer:
 
             x = energy[mask]
             y = spec[mask]
+            win_var = channel_variance[mask] if channel_variance is not None else None
             net, gross, bg_at_center, net_sigma, scale, reduced_chi2 = _fit_window(
-                x, y, center, sig, cfg.window_sigma, bin_kev, sat_terms=sat_terms or None)
+                x, y, center, sig, cfg.window_sigma, bin_kev, sat_terms=sat_terms or None,
+                shot_var=win_var)
             detection = _grade(net, net_sigma, cfg.detection_z)
             net_sigma_expanded, regime = _assess_uncertainty(
                 net_sigma, reduced_chi2, cfg.chi2_regime_threshold)
