@@ -838,16 +838,24 @@ class Pipeline:
                 _signal_axis(payload), reference))
             for e, payload in payloads.items()
         }
-        # Raw (un-normalized) net counts per energy for the COUNTING-STATISTICS screen (#4):
-        # reliability's net-count floor and the bridge eligibility are counting screens, so
-        # they must read the raw source counts, not the monitor-normalized intensities that
-        # are fused into the quant. Same valid masks as the quant means, each map on its axis.
+        # Raw net counts per energy for the COUNTING-STATISTICS screen (#4): reliability's net-count
+        # floor and the bridge eligibility are counting screens ("how many photons were counted"), so
+        # they read the RAW SUMMED photons over each cluster's valid pixels (full sqrt(M) counting
+        # evidence) — not the per-pixel raw mean, nor the monitor-normalized intensities fused into the
+        # quant. Same valid masks as the quant means, each map on its own axis.
         raw_by_e = {em.excitation_kev: em.payload for em in group}
+
+        def _summed_photon_peaks(raw_payload, e):
+            cb = compute_cluster_counting_basis(
+                clustering, raw_payload, valid_mask=quant_masks.get(e),
+                correction_factors=_pixel_correction_factors(raw_payload))
+            sums = ClusterMeanSpectra(means=cb.photon_sums, pixel_counts=cb.pixel_counts,
+                                      cluster_ids=cb.cluster_ids, n_clusters=cb.n_clusters)
+            return measure_peaks(sums, _signal_axis(raw_payload), reference)
+
         per_energy_raw = {
             e: {int(ps.cluster_id): {m.label: m.net for m in ps.measurements}
-                for ps in measure_peaks(
-                    compute_cluster_means(clustering, raw_by_e[e], valid_mask=quant_masks.get(e)),
-                    _signal_axis(raw_by_e[e]), reference)}
+                for ps in _summed_photon_peaks(raw_by_e[e], e)}
             for e in payloads
         }
         rel_cfg = cfg.reliability or ReliabilityConfig()
