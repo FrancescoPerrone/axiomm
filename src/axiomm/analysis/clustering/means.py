@@ -9,7 +9,11 @@ from __future__ import annotations
 
 import numpy as np
 
-from axiomm.analysis.clustering.models import ClusteringResult, ClusterMeanSpectra
+from axiomm.analysis.clustering.models import (
+    ClusterCountingBasis,
+    ClusteringResult,
+    ClusterMeanSpectra,
+)
 from axiomm.analysis.errors import PayloadValidationError
 from axiomm.analysis.models import AnalysisProvenance, Diagnostic
 from axiomm.analysis.reshape import pixels_by_channels
@@ -146,4 +150,73 @@ def compute_cluster_means(result: ClusteringResult, source, *, valid_mask=None) 
     )
 
 
-__all__ = ["compute_cluster_means"]
+def compute_cluster_counting_basis(result: ClusteringResult, raw_source, *, valid_mask=None,
+                                   correction_factors=None) -> ClusterCountingBasis:
+    """Per-cluster raw-counting evidence: summed photons and the reported-intensity counting variance.
+
+    ``raw_source`` is the RAW-count cube/signal (pre-normalisation). ``valid_mask`` (per-pixel bool,
+    nav-shaped or flat) excludes pixels exactly as :func:`compute_cluster_means` does.
+    ``correction_factors`` is the per-pixel known factor ``a_r`` applied to form the reported intensity
+    (e.g. ``median/divisor`` from the monitor normalisation); ``None`` means uniform ``a_r = 1`` (the
+    raw cluster mean). For each cluster of M valid pixels this returns ``photon_sums = Sum_r X_r`` and
+    ``counting_variance = Sum_r a_r^2 X_r / M^2`` per channel — the variance of ``Sum_r a_r X_r / M``.
+    """
+    flat = pixels_by_channels(raw_source)
+    labels = np.asarray(result.labels)
+    if flat.n_pixels != labels.size:
+        raise PayloadValidationError(
+            f"raw_source has {flat.n_pixels} pixels but the clustering labelled {labels.size}.")
+    if valid_mask is None:
+        vmask = np.ones(labels.size, dtype=bool)
+    else:
+        vmask = np.asarray(valid_mask, dtype=bool).reshape(-1)
+        if vmask.size != labels.size:
+            raise PayloadValidationError(
+                f"valid_mask has {vmask.size} pixels but the clustering labelled {labels.size}.")
+    if correction_factors is None:
+        a = np.ones(labels.size, dtype=float)
+        uniform = True
+    else:
+        a = np.asarray(correction_factors, dtype=float).reshape(-1)
+        if a.size != labels.size:
+            raise PayloadValidationError(
+                f"correction_factors has {a.size} values but the clustering labelled {labels.size}.")
+        if not np.all(np.isfinite(a)) or np.any(a < 0):
+            raise PayloadValidationError("correction_factors must be finite and non-negative.")
+        uniform = bool(np.allclose(a, a[vmask][0] if vmask.any() else 1.0))
+
+    X = flat.matrix
+    cluster_ids = np.asarray(result.cluster_ids)
+    photon_sums = np.zeros((cluster_ids.size, flat.n_channels), dtype=float)
+    counting_variance = np.full((cluster_ids.size, flat.n_channels), np.nan, dtype=float)
+    counts = np.zeros(cluster_ids.size, dtype=int)
+    diagnostics: list[Diagnostic] = []
+    for i, cid in enumerate(cluster_ids):
+        mask = (labels == cid) & vmask
+        M = int(mask.sum())
+        counts[i] = M
+        if M == 0:
+            diagnostics.append(Diagnostic(
+                "warning", "empty_cluster",
+                f"Cluster {int(cid)} has no valid pixels; counting basis is NaN."))
+            continue
+        Xc = X[mask]
+        ac = a[mask]
+        photon_sums[i] = Xc.sum(axis=0)
+        counting_variance[i] = (ac[:, None] ** 2 * Xc).sum(axis=0) / (M * M)
+
+    src_backend = result.provenance.backend if result.provenance else "unknown"
+    provenance = AnalysisProvenance(
+        tool="clustering", backend=src_backend,
+        params={"aggregation": "cluster_counting_basis", "n_clusters": int(result.n_clusters),
+                "correction_factors": "uniform" if uniform else "per_pixel",
+                "basis": "photon_sum (detection, Poisson) + Sum_r a_r^2 X_r / M^2 "
+                         "(reported-intensity counting variance); excludes correction-factor "
+                         "uncertainty"})
+    return ClusterCountingBasis(
+        photon_sums=photon_sums, counting_variance=counting_variance, pixel_counts=counts,
+        cluster_ids=cluster_ids.copy(), n_clusters=int(result.n_clusters),
+        correction_factors_uniform=uniform, provenance=provenance, diagnostics=diagnostics)
+
+
+__all__ = ["compute_cluster_counting_basis", "compute_cluster_means"]

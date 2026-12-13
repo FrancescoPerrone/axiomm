@@ -55,4 +55,32 @@ class ClusterMeanSpectra:
     diagnostics: list[Diagnostic] = field(default_factory=list)
 
 
-__all__ = ["ClusterMeanSpectra", "ClusteringResult"]
+@dataclass
+class ClusterCountingBasis:
+    """Per-cluster RAW-counting evidence, aligned row-for-row to ``cluster_ids``.
+
+    Separate from :class:`ClusterMeanSpectra` (which holds the intensity used for composition). This
+    carries what the counting statistics actually support:
+
+    * ``photon_sums`` — ``Sum_r X_r`` over the valid cluster pixels (raw summed photons). Poisson
+      variance equals the value, so detection graded on this uses the full ``sqrt(M)`` counting
+      information of the aggregated pixels.
+    * ``counting_variance`` — the per-channel variance of the REPORTED aggregated intensity
+      ``Sum_r a_r X_r / M`` on its own basis: ``Sum_r a_r^2 lambda_r / M^2`` (estimated with
+      ``lambda_r = X_r``). With uniform ``a_r`` this is the raw-mean variance; with unequal known
+      pixel correction factors it is the corrected-mean variance. It does NOT include any uncertainty
+      of the correction factors ``a_r`` themselves (those are treated as known) — kept identifiable
+      and excluded, not folded in silently.
+    """
+
+    photon_sums: np.ndarray
+    counting_variance: np.ndarray
+    pixel_counts: np.ndarray
+    cluster_ids: np.ndarray
+    n_clusters: int
+    correction_factors_uniform: bool = True
+    provenance: AnalysisProvenance | None = None
+    diagnostics: list[Diagnostic] = field(default_factory=list)
+
+
+__all__ = ["ClusterCountingBasis", "ClusterMeanSpectra", "ClusteringResult"]

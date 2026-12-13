@@ -115,3 +115,40 @@ def test_heterogeneity_within_admissible_interval():
     cms = compute_cluster_means(result, _source(data))
     finite = cms.heterogeneity[np.isfinite(cms.heterogeneity)]
     assert np.all((finite >= 0.0) & (finite <= 2.0))
+
+
+def test_counting_basis_sum_and_uniform_variance():
+    """photon_sums = Sum_r X_r; uniform a_r -> counting_variance = Sum_r X_r / M^2."""
+    from axiomm.analysis.clustering.means import compute_cluster_counting_basis
+    # 4 pixels, 2 channels; cluster 0 = pixels {0,3}, cluster 1 = {1,2}
+    data = np.array([[[10.0, 2], [4, 6]], [[8, 0], [20, 10]]])   # (2,2,2)
+    result = _clustering([0, 1, 1, 0], (2, 2), [0, 1])
+    cb = compute_cluster_counting_basis(result, _source(data))
+    # cluster 0 members: pixel0 [10,2], pixel3 [20,10] -> sum [30,12], M=2, var = sum/4 = [7.5,3]
+    np.testing.assert_allclose(cb.photon_sums[0], [30.0, 12.0])
+    np.testing.assert_allclose(cb.counting_variance[0], [7.5, 3.0])
+    assert cb.correction_factors_uniform is True
+
+
+def test_counting_basis_unequal_correction_factors():
+    """counting_variance = Sum_r a_r^2 X_r / M^2 for unequal known pixel factors."""
+    from axiomm.analysis.clustering.means import compute_cluster_counting_basis
+    data = np.array([[[10.0], [4]], [[8], [20]]])               # (2,2,1): pixels 0,1,2,3
+    result = _clustering([0, 0, 0, 0], (2, 2), [0])             # one cluster, M=4
+    a = np.array([1.0, 2.0, 0.5, 1.0])                          # per-pixel factors
+    cb = compute_cluster_counting_basis(result, _source(data), correction_factors=a)
+    # sum X = 10+4+8+20 = 42; Sum a^2 X = 1*10 + 4*4 + 0.25*8 + 1*20 = 10+16+2+20 = 48; /M^2=16
+    np.testing.assert_allclose(cb.photon_sums[0], [42.0])
+    np.testing.assert_allclose(cb.counting_variance[0], [48.0 / 16.0])
+    assert cb.correction_factors_uniform is False
+
+
+def test_counting_basis_honours_valid_mask():
+    from axiomm.analysis.clustering.means import compute_cluster_counting_basis
+    data = np.array([[[10.0], [4]], [[8], [20]]])
+    result = _clustering([0, 0, 0, 0], (2, 2), [0])
+    mask = np.array([True, True, False, True])                  # drop pixel 2
+    cb = compute_cluster_counting_basis(result, _source(data), valid_mask=mask)
+    # M=3, sum = 10+4+20 = 34, var = 34/9
+    np.testing.assert_allclose(cb.photon_sums[0], [34.0])
+    np.testing.assert_allclose(cb.counting_variance[0], [34.0 / 9.0])

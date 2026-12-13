@@ -70,12 +70,24 @@ class PeakMeasurement:
     background: float   # per-channel background under the peak
     n_channels: int     # channels in the peak window
     in_range: bool      # was the line inside the axis span
-    #: 1-sigma COUNTING-statistics uncertainty on ``net`` (Poisson, propagated through the fit), or
-    #: ``None``. It is the random run-to-run scatter ONLY: it does NOT include line-shape, background,
-    #: overlap or calibration (model) uncertainty, so it is a LOWER BOUND on the total area
-    #: uncertainty. At high counts it can be far smaller than a reproducible model bias.
+    #: 1-sigma COUNTING-statistics uncertainty on ``net``, IN THE SAME UNITS AS ``net`` and on
+    #: ``net``'s own basis (Poisson for a raw-count spectrum; the corrected-mean counting variance
+    #: ``Sum_r a_r^2 lambda_r / M^2`` propagated through the fit for an aggregated / normalised
+    #: intensity), or ``None``. It is the random run-to-run scatter of the REPORTED intensity ONLY: it
+    #: does NOT include line-shape, background, overlap or calibration (model) uncertainty, nor the
+    #: uncertainty of the monitor/detector correction factors themselves, so it is a LOWER BOUND on
+    #: the total area uncertainty. Because it is on ``net``'s own basis, ``net_sigma / net`` is a valid
+    #: relative uncertainty; a consumer must NEVER pair it with a net on a different (e.g. raw-count)
+    #: basis. The raw-count evidence that graded ``detection`` lives in ``detection_significance``.
     net_sigma: float | None = None
     detection: str = "unknown"       # evidence grade; one of DETECTION_STATUSES
+    #: The raw-count detection evidence, kept EXPLICITLY SEPARATE from ``net_sigma``: the
+    #: counting-significance ``net/net_sigma`` of the raw summed photons over the valid pixels that
+    #: produced the ``detection`` grade (so detection uses the full sqrt(M) counting information of the
+    #: aggregated pixels), or ``None`` when detection was graded on the reported spectrum directly
+    #: (a single raw-count spectrum) or not graded on a counting basis. This is NOT the uncertainty of
+    #: the reported ``net`` — it is the evidence behind the grade, in raw-count significance units.
+    detection_significance: float | None = None
     #: Reduced chi^2 of the fit over the peak window (model vs data, per-channel Poisson variance),
     #: or ``None``. A FIT DIAGNOSTIC: ~1 means the residual is consistent with counting noise; well
     #: above 1 means the window shows unmodelled structure. A value near 1 does NOT prove the area is
@@ -127,6 +139,14 @@ class PeakMeasurement:
             raise PayloadValidationError(
                 f"PeakMeasurement.detection must be one of {sorted(DETECTION_STATUSES)}; "
                 f"got {self.detection!r} for {self.label!r}."
+            )
+        if self.detection_significance is not None and not (
+                isinstance(self.detection_significance, (int, float))
+                and math.isfinite(float(self.detection_significance))
+                and self.detection_significance >= 0):
+            raise PayloadValidationError(
+                f"PeakMeasurement.detection_significance must be a non-negative finite number or "
+                f"None; got {self.detection_significance!r} for {self.label!r}."
             )
         if self.fit_reduced_chi2 is not None and not (
                 isinstance(self.fit_reduced_chi2, (int, float))

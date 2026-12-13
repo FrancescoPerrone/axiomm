@@ -14,7 +14,13 @@ from pathlib import Path
 
 import numpy as np
 
-from axiomm.analysis.clustering import GMMClusterer, GMMConfig, compute_cluster_means
+from axiomm.analysis.clustering import (
+    GMMClusterer,
+    GMMConfig,
+    compute_cluster_counting_basis,
+    compute_cluster_means,
+)
+from axiomm.analysis.clustering.models import ClusterMeanSpectra
 from axiomm.analysis.errors import AnalysisDependencyError, PayloadValidationError
 from axiomm.analysis.models import Diagnostic
 from axiomm.analysis.peaks import measure_peaks
@@ -86,33 +92,53 @@ def _downgrade_unconverged_reliability(reliability, unconverged_ids):
     return out
 
 
-def _apply_count_basis_grades(norm_sets, raw_sets):
-    """Transfer the detection grade + net_sigma computed on the RAW (counting-basis) cluster means
-    onto the normalized-means quant peaks (matched by cluster id + line). The quantified ``net`` stays
-    the normalized one; only the significance evidence comes from the counts, where Poisson variance
-    actually equals the counts."""
-    raw_by_cid = {}
-    for rs in raw_sets:
-        raw_by_cid[rs.cluster_id] = {m.label: m for m in rs.measurements}
+def _pixel_correction_factors(raw_payload):
+    """Per-pixel known correction factor ``a_r`` the normalisation applies (``a_r = median/divisor``,
+    clamped to 1 for a bad divisor — the inverse of ``_normalize_payload``'s ``scaled``). Returns a
+    flat array, or ``None`` when there is no usable ``intensity_norm`` (then the reported intensity is
+    the raw cluster mean and ``a_r = 1`` uniformly)."""
+    norm = getattr(raw_payload, "intensity_norm", None)
+    if norm is None:
+        return None
+    data = np.asarray(raw_payload.data)
+    norm = np.asarray(norm, dtype=np.float64)
+    if norm.ndim != 2 or norm.shape != data.shape[:2]:
+        return None
+    median = np.nanmedian(norm)
+    if not np.isfinite(median) or median <= 0:
+        return None
+    scaled = norm / median
+    usable = np.isfinite(scaled) & (scaled > 0)
+    a = np.where(usable, 1.0 / np.where(usable, scaled, 1.0), 1.0)
+    return a.reshape(-1)
+
+
+def _grade_on_counting_basis(reported_sets, sum_graded_sets):
+    """Grade detection on the RAW SUMMED photons while keeping the reported intensity's own
+    standard uncertainty.
+
+    ``reported_sets`` are measured on the (normalised) cluster means WITH the corrected-mean counting
+    variance, so their ``net`` is the reported intensity and ``net_sigma`` is that intensity's 1-sigma
+    on its own basis (``net_sigma/net`` valid). ``sum_graded_sets`` are measured on the summed photons
+    (Poisson), so their grade carries the full sqrt(M) counting evidence. We take ``detection`` from
+    the sum and record its ``net/net_sigma`` as ``detection_significance`` — the raw-count evidence is
+    kept EXPLICITLY SEPARATE from the reported ``net_sigma`` (never a raw sigma divided by a
+    normalised net). The uncertainty family (net_sigma, expanded, regime, chi2) stays the reported
+    fit's, so it remains mutually consistent and in the reported intensity's units."""
+    sum_by_cid = {ss.cluster_id: {m.label: m for m in ss.measurements} for ss in sum_graded_sets}
     out = []
-    for ns in norm_sets:
-        rawmap = raw_by_cid.get(ns.cluster_id, {})
+    for rs in reported_sets:
+        summap = sum_by_cid.get(rs.cluster_id, {})
         new_ms = []
-        for m in ns.measurements:
-            rg = rawmap.get(m.label)
-            if rg is not None:
-                # The significance evidence comes from the RAW (counting-basis) fit: transfer the whole
-                # uncertainty family together (net_sigma, its expanded companion, the goodness-of-fit
-                # and the regime) so they stay mutually consistent and the expanded>=counting invariant
-                # holds. The quantified ``net`` stays the normalized one.
+        for m in rs.measurements:
+            sg = summap.get(m.label)
+            if sg is not None:
+                sig = (sg.net / sg.net_sigma) if (sg.net_sigma and sg.net_sigma > 0) else None
                 new_ms.append(dataclasses.replace(
-                    m, detection=rg.detection, net_sigma=rg.net_sigma,
-                    fit_reduced_chi2=rg.fit_reduced_chi2,
-                    net_sigma_expanded=rg.net_sigma_expanded,
-                    uncertainty_regime=rg.uncertainty_regime))
+                    m, detection=sg.detection, detection_significance=sig))
             else:
                 new_ms.append(m)
-        out.append(dataclasses.replace(ns, measurements=tuple(new_ms)))
+        out.append(dataclasses.replace(rs, measurements=tuple(new_ms)))
     return tuple(out)
 
 
@@ -490,15 +516,26 @@ class Pipeline:
                 noise_kev=rules.resolution_noise_kev, fano=rules.resolution_fano,
                 window_sigma=rules.peak_fit_window_sigma,
                 detection_z=getattr(rules, "detection_z", 3.0)))
-        peaks = measure_peaks(means, signal_axis, reference, measurer=measurer)
-        # The evidence grade is a counting-statistics decision; the monitor-normalized cluster means
-        # no longer have per-channel variance equal to their counts. So when a raw payload is
-        # available, grade on the RAW cluster means and transfer the grade onto the (normalized)
-        # quant peaks — the quantified net stays normalized, only the significance comes from counts.
+        # The monitor-normalized cluster means no longer have per-channel variance equal to their
+        # counts. When a raw payload is available (corrected/local-fit path), build the counting basis
+        # and (1) give the reported-intensity fit its corrected-mean counting variance so net_sigma is
+        # the reported net's own 1-sigma, and (2) grade detection on the RAW SUMMED photons (full
+        # sqrt(M) counting evidence). The quantified net stays the normalized intensity.
+        channel_variance = None
+        counting_basis = None
         if corrected and measurer is not None and raw_payload is not None and clustering is not None:
-            raw_graded = measure_peaks(compute_cluster_means(clustering, raw_payload),
-                                       _signal_axis(raw_payload), reference, measurer=measurer)
-            peaks = _apply_count_basis_grades(peaks, raw_graded)
+            counting_basis = compute_cluster_counting_basis(
+                clustering, raw_payload, correction_factors=_pixel_correction_factors(raw_payload))
+            channel_variance = counting_basis.counting_variance
+        peaks = measure_peaks(means, signal_axis, reference, measurer=measurer,
+                              channel_variance=channel_variance)
+        if counting_basis is not None:
+            photon_sum_means = ClusterMeanSpectra(
+                means=counting_basis.photon_sums, pixel_counts=counting_basis.pixel_counts,
+                cluster_ids=counting_basis.cluster_ids, n_clusters=counting_basis.n_clusters)
+            sum_graded = measure_peaks(photon_sum_means, _signal_axis(raw_payload), reference,
+                                       measurer=measurer)
+            peaks = _grade_on_counting_basis(peaks, sum_graded)
 
         quant_elements = self._quant_elements(reference, reference.element_refs(cations))
         if corrected:
@@ -572,15 +609,21 @@ class Pipeline:
             k = compute_k_factors(reference.element_refs(cations),
                                   excitation_kev=cfg.beam_energy_kev, reference=cfg.reference_element)
             quant = quantify_cluster_means(list(peaks), k, quant_elements, reference_name=reference.name)
-        # The net-count floor is a counting-statistics screen, so grade it on the RAW
-        # (un-normalized) net counts, not the monitor-normalized quant intensities whose
-        # magnitude no longer reflects how many photons were counted (#4). The weight
-        # percents still come from the normalized quant.
+        # The net-count floor is a counting-statistics screen — "how many photons were counted" — so
+        # grade it on the RAW SUMMED photons over the cluster's valid pixels, NOT the per-pixel raw
+        # mean (which ignores sqrt(M)) nor the monitor-normalized quant intensities (whose magnitude
+        # no longer reflects counted photons). The weight percents still come from the normalized
+        # quant; only the floor's counting basis is the summed photons.
         counting_nets = None
         if raw_payload is not None and clustering is not None:
-            raw_means = compute_cluster_means(clustering, raw_payload)
+            cb = counting_basis if counting_basis is not None else compute_cluster_counting_basis(
+                clustering, raw_payload, correction_factors=_pixel_correction_factors(raw_payload))
+            photon_sum_means = ClusterMeanSpectra(
+                means=cb.photon_sums, pixel_counts=cb.pixel_counts,
+                cluster_ids=cb.cluster_ids, n_clusters=cb.n_clusters)
             counting_nets = {int(ps.cluster_id): {m.label: m.net for m in ps.measurements}
-                             for ps in measure_peaks(raw_means, _signal_axis(raw_payload), reference)}
+                             for ps in measure_peaks(photon_sum_means, _signal_axis(raw_payload),
+                                                     reference)}
         reliability = assess_cluster_reliability(
             list(quant), means, config=cfg.reliability or ReliabilityConfig(),
             counting_nets=counting_nets)
@@ -795,16 +838,24 @@ class Pipeline:
                 _signal_axis(payload), reference))
             for e, payload in payloads.items()
         }
-        # Raw (un-normalized) net counts per energy for the COUNTING-STATISTICS screen (#4):
-        # reliability's net-count floor and the bridge eligibility are counting screens, so
-        # they must read the raw source counts, not the monitor-normalized intensities that
-        # are fused into the quant. Same valid masks as the quant means, each map on its axis.
+        # Raw net counts per energy for the COUNTING-STATISTICS screen (#4): reliability's net-count
+        # floor and the bridge eligibility are counting screens ("how many photons were counted"), so
+        # they read the RAW SUMMED photons over each cluster's valid pixels (full sqrt(M) counting
+        # evidence) — not the per-pixel raw mean, nor the monitor-normalized intensities fused into the
+        # quant. Same valid masks as the quant means, each map on its own axis.
         raw_by_e = {em.excitation_kev: em.payload for em in group}
+
+        def _summed_photon_peaks(raw_payload, e):
+            cb = compute_cluster_counting_basis(
+                clustering, raw_payload, valid_mask=quant_masks.get(e),
+                correction_factors=_pixel_correction_factors(raw_payload))
+            sums = ClusterMeanSpectra(means=cb.photon_sums, pixel_counts=cb.pixel_counts,
+                                      cluster_ids=cb.cluster_ids, n_clusters=cb.n_clusters)
+            return measure_peaks(sums, _signal_axis(raw_payload), reference)
+
         per_energy_raw = {
             e: {int(ps.cluster_id): {m.label: m.net for m in ps.measurements}
-                for ps in measure_peaks(
-                    compute_cluster_means(clustering, raw_by_e[e], valid_mask=quant_masks.get(e)),
-                    _signal_axis(raw_by_e[e]), reference)}
+                for ps in _summed_photon_peaks(raw_by_e[e], e)}
             for e in payloads
         }
         rel_cfg = cfg.reliability or ReliabilityConfig()
