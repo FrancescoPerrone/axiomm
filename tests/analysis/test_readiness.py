@@ -10,6 +10,8 @@ import json
 
 import pytest
 
+xraylib = pytest.importorskip("xraylib")  # readiness line-eligibility uses xraylib edge/line energies
+
 from axiomm.analysis.errors import PayloadValidationError
 from axiomm.analysis.mineralogy.reference import ElementRef
 from axiomm.analysis.peaks.models import PeakMeasurement, PeakMeasurementSet
