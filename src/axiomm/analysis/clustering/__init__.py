@@ -17,8 +17,15 @@ from axiomm.analysis.aliases import UNSET, resolve_alias
 from axiomm.analysis.clustering.base import Clusterer
 from axiomm.analysis.clustering.gmm import GMMClusterer, GMMConfig
 from axiomm.analysis.clustering.hdbscan import HDBSCANClusterer, HDBSCANConfig
-from axiomm.analysis.clustering.means import compute_cluster_means
-from axiomm.analysis.clustering.models import ClusteringResult, ClusterMeanSpectra
+from axiomm.analysis.clustering.means import (
+    compute_cluster_counting_basis,
+    compute_cluster_means,
+)
+from axiomm.analysis.clustering.models import (
+    ClusterCountingBasis,
+    ClusteringResult,
+    ClusterMeanSpectra,
+)
 from axiomm.analysis.registry import Registry
 
 #: Registry mapping a stable name to a clusterer **class** (not instance).
@@ -69,6 +76,7 @@ def cluster(features, *, backend=UNSET, method=UNSET, n_clusters: int | None = N
 
 
 __all__ = [
+    "ClusterCountingBasis",
     "ClusterMeanSpectra",
     "Clusterer",
     "ClusteringResult",
@@ -78,6 +86,7 @@ __all__ = [
     "HDBSCANConfig",
     "cluster",
     "clusterers",
+    "compute_cluster_counting_basis",
     "compute_cluster_means",
     "get_clusterer",
 ]
