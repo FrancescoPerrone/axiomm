@@ -264,9 +264,15 @@ def _fit_window(x, y, center, sig, window_sigma, bin_kev, *, sat_terms=None, sho
             amp_var += proj ** 2 * float(parent_rel) ** 2
     net_sigma = max(math.sqrt(max(amp_var, 0.0)) * scale, 0.0)
     # Window goodness of fit: reduced chi^2 of the fitted model against the (signed) window counts,
-    # using the same per-channel variance as the uncertainty. dof = channels - 3 fitted params.
-    dof = max(len(y) - design.shape[1], 1)
-    reduced_chi2 = float(np.sum((np.asarray(y, dtype=float) - model) ** 2 / var_per_channel) / dof)
+    # using the same per-channel variance as the uncertainty. A supplied per-channel variance (an
+    # aggregated spectrum) can be exactly zero where every pixel had zero counts; such a channel
+    # carries no counting constraint, so it is excluded from chi^2 (and contributes 0 to amp_var
+    # above). The default path's variance is ``max(model, 1) >= 1`` everywhere, so every channel is
+    # kept and the result is unchanged. dof = kept channels - 3 fitted params.
+    resid = np.asarray(y, dtype=float) - model
+    nz = var_per_channel > 0
+    dof = max(int(nz.sum()) - design.shape[1], 1)
+    reduced_chi2 = float(np.sum((resid[nz] ** 2) / var_per_channel[nz]) / dof) if nz.any() else 0.0
     return net, gross, bg_at_center, net_sigma, scale, reduced_chi2
 
 
