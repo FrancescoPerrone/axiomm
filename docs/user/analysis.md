@@ -9,6 +9,58 @@ This page shows, for every tool available today, the exact import, a
 minimal runnable example, and its real output. Every snippet below was run
 as shown.
 
+## The public API at a glance
+
+Everything is one import from the top level. `axiomm.Pipeline` is the front
+door; the same stages are standalone, composable tools; and **every
+quantitative result carries an explicit, inspectable uncertainty and detection
+read-out**, computed on the correct counting basis.
+
+```python
+from axiomm import (
+    Pipeline,                               # one-call front door (recommended start)
+    convert_file, AxiommSignalPayload,      # instrument file -> analysis-ready signal
+    decompose, cluster, measure_peaks,      # the analysis stages, composable by hand
+    compute_k_factors, quantify,            # theoretical k-factors + Cliff-Lorimer
+    assess_reliability, match_minerals,     # reliability gate + exploratory matching
+    render_report,                          # self-contained, shareable HTML report
+)
+```
+
+**Uncertainty and detection are first-class.** Every `PeakMeasurement` the
+extractor returns carries, each on its correct basis:
+
+- **`net`** (reported line intensity) and **`net_sigma`** — its 1-sigma
+  **counting** standard uncertainty on the *reported* basis, a lower bound
+  (counting statistics only; excludes line-shape, background, calibration).
+  `net_sigma_expanded` / `uncertainty_regime` flag when the window misfit says
+  the counting σ is not the whole story.
+- **`detection`** and **`detection_significance`** — whether the line is
+  detected, graded on the **raw summed photons** over a cluster's valid pixels,
+  so aggregating *M* pixels contributes its full √*M* of evidence (never the
+  per-pixel mean).
+
+For cluster-aggregated work the summed photons and the corrected-mean counting
+variance are exposed directly, so the extractor reports `net_sigma` on the right
+basis:
+
+```python
+from axiomm.analysis.clustering import compute_cluster_counting_basis
+from axiomm.analysis.peaks import measure_peaks, LocalFitMeasurer
+
+basis = compute_cluster_counting_basis(clustering, raw_payload)   # photon_sums + counting_variance per cluster
+peaks = measure_peaks(means, energy_axis, lines,
+                      measurer=LocalFitMeasurer(),
+                      channel_variance=basis.counting_variance)    # net_sigma on the reported basis
+```
+
+A verified, end-to-end runnable walk-through is in
+[`docs/examples/cluster_counting_basis.py`](../examples/cluster_counting_basis.py):
+sum vs corrected-mean consistency after unit conversion, the √*M* detection gain,
+sensitivity/specificity on a weak and an absent line, and a map-input →
+saved-output trace. The individual tools below — including the full uncertainty
+and detection read-out — are documented with runnable examples further down.
+
 ## Start here — the pipeline
 
 Most of the time you do not need to wire the tools together yourself.

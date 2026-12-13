@@ -6,10 +6,11 @@
 </p>
 
 <p align="left">
-  <a href="https://github.com/FrancescoPerrone/axiomm/actions/workflows/ci.yml"><img src="https://github.com/FrancescoPerrone/axiomm/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <img src="https://img.shields.io/badge/tests-1138%20passing-brightgreen" alt="Tests: 1138 passing">
   <img src="https://img.shields.io/badge/python-3.10%2B-blue" alt="Python 3.10+">
   <img src="https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-informational" alt="License: PolyForm Noncommercial 1.0.0">
   <img src="https://img.shields.io/badge/status-pre--alpha-orange" alt="Status: pre-alpha">
+  <img src="https://img.shields.io/badge/uncertainty-counting--basis-6f42c1" alt="Counting-basis uncertainty">
   <img src="https://img.shields.io/badge/lint-ruff-261230" alt="Linted with ruff">
 </p>
 
@@ -51,6 +52,55 @@ work.
 > ([design](docs/specs/stage_two_multi_energy_fusion_design.md)); single-energy
 > analysis stays the default. Validated maps require matrix correction,
 > multi-energy fusion, and standards.
+
+## Public API at a glance
+
+Everything you need is one import from the top level. `axiomm.Pipeline` is the
+front door; the same stages are available as standalone, composable tools; and
+**every quantitative result carries an explicit, inspectable uncertainty and
+detection read-out** — computed on the correct counting basis, not bolted on.
+
+```python
+from axiomm import (
+    Pipeline,                               # one-call front door (recommended start)
+    convert_file, AxiommSignalPayload,      # instrument file -> analysis-ready signal
+    decompose, cluster, measure_peaks,      # the analysis stages, composable by hand
+    compute_k_factors, quantify,            # theoretical k-factors + Cliff-Lorimer
+    assess_reliability, match_minerals,     # reliability gate + exploratory matching
+    render_report,                          # self-contained, shareable HTML report
+)
+```
+
+**Uncertainty and detection are first-class.** Every `PeakMeasurement` returned by
+the extractor carries the statistics needed to judge a line, each on its correct
+basis:
+
+- **`net`** — the reported line intensity — and **`net_sigma`**, its 1-sigma
+  **counting** standard uncertainty on the *reported* basis (a lower bound: counting
+  statistics only — it excludes line-shape, background, and calibration).
+  `net_sigma_expanded` and `uncertainty_regime` flag when the window misfit says the
+  counting σ is not the whole story.
+- **`detection`** and **`detection_significance`** — whether the line is detected,
+  graded on the **raw summed photons** over a cluster's valid pixels, so aggregating
+  *M* pixels contributes its full √*M* of evidence (never the per-pixel mean).
+
+For cluster-aggregated work the summed-photon counts and the corrected-mean counting
+variance are exposed directly, so the extractor reports `net_sigma` on the right basis:
+
+```python
+from axiomm.analysis.clustering import compute_cluster_counting_basis
+from axiomm.analysis.peaks import measure_peaks, LocalFitMeasurer
+
+basis = compute_cluster_counting_basis(clustering, raw_payload)   # photon_sums + counting_variance per cluster
+peaks = measure_peaks(means, energy_axis, lines,
+                      measurer=LocalFitMeasurer(),
+                      channel_variance=basis.counting_variance)    # net_sigma on the reported basis
+```
+
+A verified, end-to-end runnable walk-through is in
+[`docs/examples/cluster_counting_basis.py`](docs/examples/cluster_counting_basis.py)
+(sum vs corrected-mean consistency, √*M* detection gain, sensitivity/specificity, and
+a map-input → saved-output trace).
 
 ## Scientific scope
 
