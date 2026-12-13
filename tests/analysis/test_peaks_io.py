@@ -43,7 +43,8 @@ def test_roundtrip_preserves_uncertainty_regime_fields(tmp_path):
     pset = PeakMeasurementSet(
         measurements=(
             PeakMeasurement("Fe", 6.404, 5000.0, 6000.0, 20.0, 9, True, net_sigma=80.0,
-                            detection="detected", fit_reduced_chi2=2.6,
+                            detection="detected", detection_significance=42.5,
+                            fit_reduced_chi2=2.6,
                             net_sigma_expanded=129.0, uncertainty_regime="model_limited"),
         ),
         provenance=AnalysisProvenance(tool="peaks", backend="local_fit"),
@@ -52,6 +53,7 @@ def test_roundtrip_preserves_uncertainty_regime_fields(tmp_path):
     m = read_peaks(tmp_path, "u").measurements[0]
     assert m.net_sigma == 80.0
     assert m.detection == "detected"
+    assert m.detection_significance == 42.5
     assert m.fit_reduced_chi2 == 2.6
     assert m.net_sigma_expanded == 129.0
     assert m.uncertainty_regime == "model_limited"

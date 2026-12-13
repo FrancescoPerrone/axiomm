@@ -13,7 +13,7 @@ from axiomm.analysis.errors import OutputExistsError
 from axiomm.analysis.models import AnalysisProvenance, Diagnostic
 from axiomm.analysis.peaks.models import PeakMeasurement, PeakMeasurementSet
 
-SCHEMA_VERSION = 2   # v2 adds net_sigma, detection and the uncertainty-regime fields (v1 read-safe)
+SCHEMA_VERSION = 3   # v3 adds detection_significance (v1/v2 read-safe); v2 added the uncertainty fields
 
 
 def _prov_to_dict(prov):
@@ -45,6 +45,7 @@ def write_peaks(pset: PeakMeasurementSet, directory, stem: str,
              "gross": m.gross, "background": m.background,
              "n_channels": m.n_channels, "in_range": m.in_range,
              "net_sigma": m.net_sigma, "detection": m.detection,
+             "detection_significance": m.detection_significance,
              "fit_reduced_chi2": m.fit_reduced_chi2,
              "net_sigma_expanded": m.net_sigma_expanded,
              "uncertainty_regime": m.uncertainty_regime}
@@ -72,6 +73,7 @@ def read_peaks(directory, stem: str) -> PeakMeasurementSet:
             n_channels=m["n_channels"], in_range=m["in_range"],
             # v1 files omit these; default to the ungraded/unassessed values so old files still load.
             net_sigma=m.get("net_sigma"), detection=m.get("detection", "unknown"),
+            detection_significance=m.get("detection_significance"),
             fit_reduced_chi2=m.get("fit_reduced_chi2"),
             net_sigma_expanded=m.get("net_sigma_expanded"),
             uncertainty_regime=m.get("uncertainty_regime", "undetermined"),
