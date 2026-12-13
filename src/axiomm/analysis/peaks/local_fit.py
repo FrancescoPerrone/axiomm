@@ -260,7 +260,7 @@ def _fit_window(x, y, center, sig, window_sigma, bin_kev, *, sat_terms=None, sho
         coherent = math.fsum(projections)
         amp_var += float(escape_cal_rel) ** 2 * coherent ** 2
         # PARENT counting-noise is independent per satellite -> sum squares.
-        for proj, (_em, parent_rel) in zip(projections, escape_models):
+        for proj, (_em, parent_rel) in zip(projections, escape_models, strict=False):
             amp_var += proj ** 2 * float(parent_rel) ** 2
     net_sigma = max(math.sqrt(max(amp_var, 0.0)) * scale, 0.0)
     # Window goodness of fit: reduced chi^2 of the fitted model against the (signed) window counts,
@@ -492,7 +492,7 @@ class LocalFitMeasurer:
                 continue
 
             gross_value = float(np.sum(y_obs))            # preserve the ORIGINAL measured gross
-            net, gross, bg_at_center, net_sigma, scale, reduced_chi2 = _fit_window(
+            net, gross, bg_at_center, net_sigma, _scale, reduced_chi2 = _fit_window(
                 x, residual, center, sig, cfg.window_sigma, bin_kev,
                 shot_var=shot_var, gross_value=gross_value, escape_models=escape_models,
                 escape_cal_rel=cfg.escape_fraction_rel_sigma)

@@ -133,23 +133,24 @@ def main():
 
     # (4) masked pixels ------------------------------------------------------------------------
     pix2 = rng.poisson(np.broadcast_to(lam, (20, NCH))).astype(float)
-    mask = np.ones(20, bool); mask[::4] = False     # drop 5 pixels
-    sM, mM, basisM = _measure_sum_and_mean(pix2, valid_mask=mask)
+    mask = np.ones(20, bool)
+    mask[::4] = False                                # drop 5 pixels
+    sM, _mM, _basisM = _measure_sum_and_mean(pix2, valid_mask=mask)
     print(f"(4) masked: {int(mask.sum())}/20 pixels valid; summed-photon detection={sM.detection}, "
           f"significance={sM.net/sM.net_sigma:.2f} (excluded pixels contribute nothing).\n")
 
     # (5) unequal per-pixel correction factors: variance uses Sum a_r^2 X_r / M^2 --------------
     pix3 = rng.poisson(np.broadcast_to(lam, (30, NCH))).astype(float)
     a = rng.uniform(0.5, 1.5, size=30)
-    s3, m3, basis3 = _measure_sum_and_mean(pix3, correction_factors=a)
+    _s3, m3, basis3 = _measure_sum_and_mean(pix3, correction_factors=a)
     print(f"(5) unequal divisors: correction_factors_uniform={basis3.correction_factors_uniform}; "
           f"reported net_sigma={m3.net_sigma:.3f} on the Sum_r a_r^2 X_r / M^2 basis "
           f"(net_sigma/net={m3.net_sigma/m3.net:.4f}).\n")
 
     # (6) deterministic unit change leaves significance invariant -------------------------------
     pixu = rng.poisson(np.broadcast_to(lam, (50, NCH))).astype(float)
-    su, mu, _ = _measure_sum_and_mean(pixu)
-    su2, mu2, _ = _measure_sum_and_mean(pixu, correction_factors=np.full(50, 1000.0))   # x1000 units
+    su, _mu, _ = _measure_sum_and_mean(pixu)
+    _su2, mu2, _ = _measure_sum_and_mean(pixu, correction_factors=np.full(50, 1000.0))   # x1000 units
     print(f"(6) x1000 unit change: significance {su.net/su.net_sigma:.2f} (base) vs "
           f"{mu2.net/mu2.net_sigma:.2f} (rescaled mean) — invariant; net scales, net_sigma scales with it.\n")
 

@@ -283,6 +283,7 @@ def test_secondary_unavailable_is_not_applied_as_silent_unity(monkeypatch):
     # A per-line fisx calculation that comes back "unavailable" must NOT be substituted by unity:
     # the correction is left UNAPPLIED, flagged incomplete, and the composition equals the
     # secondary-OFF composition (no silent correction).
+    pytest.importorskip("fisx")                       # the secondary-ON meta record imports fisx
     import axiomm.analysis.quant.matrix_correction as mc
     peaks = _peaks([("Si", 1.740, 2000.0), ("Ca", 3.692, 8000.0), ("Fe", 6.404, 60000.0)])
     els = [SI, CA, FE, OXY]

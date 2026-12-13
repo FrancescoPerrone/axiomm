@@ -214,6 +214,7 @@ def test_joint_ratio_uncertainty_is_propagated():
 
 
 def test_joint_applies_same_secondary_physics_as_single_energy():
+    pytest.importorskip("fisx")                       # secondary-fluorescence enhancement needs fisx
     rules = CompositionRules(kfactor_mode="matrix_corrected", reference_element="Ca",
                              secondary_fluorescence=True)
     a1 = AcquisitionObservation(4.6, _fwd(["Si", "K", "Ca"], 4.6, 1.0), "lowE")

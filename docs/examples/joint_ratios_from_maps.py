@@ -38,7 +38,6 @@ import numpy as np
 from axiomm.analysis.fusion.models import EnergyMap, MultiEnergyMapGroup
 from axiomm.analysis.mineralogy.reference import ElementRef
 from axiomm.analysis.peaks.local_fit import LocalFitConfig, LocalFitMeasurer
-from axiomm.io.converters.models import AxisSpec, AxiommSignalPayload
 from axiomm.analysis.quant import (
     AcquisitionObservation,
     CompositionRules,
@@ -46,6 +45,7 @@ from axiomm.analysis.quant import (
     read_joint,
     write_joint,
 )
+from axiomm.io.converters.models import AxiommSignalPayload, AxisSpec
 
 # --- illustrative reference lines (symbol, Ka keV, atomic weight, Z, oxide, emission) -------------
 REF = {

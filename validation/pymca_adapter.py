@@ -13,9 +13,8 @@ Verified on noiseless pilot fixtures: PyMca net == within-window truth to ~1e-13
 """
 from __future__ import annotations
 
-import numpy as np
-
 import generator
+import numpy as np
 
 REGION_HALF_KEV = 0.25   # fit-region half-width around each line
 

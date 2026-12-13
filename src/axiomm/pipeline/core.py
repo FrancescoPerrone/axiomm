@@ -86,7 +86,7 @@ def _downgrade_unconverged_reliability(reliability, unconverged_ids):
         if (cid is not None and int(cid) in ids and r.cluster_status == "reportable_estimate"):
             out.append(_dc.replace(
                 r, cluster_status="exploratory_only",
-                reasons=tuple(r.reasons) + ("matrix correction did not converge",)))
+                reasons=(*r.reasons, "matrix correction did not converge")))
         else:
             out.append(r)
     return out
@@ -111,6 +111,19 @@ def _pixel_correction_factors(raw_payload):
     usable = np.isfinite(scaled) & (scaled > 0)
     a = np.where(usable, 1.0 / np.where(usable, scaled, 1.0), 1.0)
     return a.reshape(-1)
+
+
+def _applied_correction_factors(raw_payload, normalize):
+    """The per-pixel correction factor ``a_r`` the REPORTED cluster-mean intensity actually carries.
+
+    The counting variance must follow the transformation *applied to the reported net*, not a divisor
+    that merely exists in metadata. When monitor normalisation ran (``normalize=True``) the reported
+    intensity is ``Sum_r a_r X_r / M`` with ``a_r = median/divisor`` (:func:`_pixel_correction_factors`),
+    so the variance is ``Sum_r a_r^2 X_r / M^2``. When normalisation did NOT run (``normalize=False``)
+    the reported intensity is the raw cluster mean ``Sum_r X_r / M`` — ``a_r = 1`` uniformly (``None``) —
+    even if the payload still carries an ``intensity_norm`` that was never applied. Returning the
+    normalisation-consistent factors keeps ``net_sigma`` the standard uncertainty of the net as reported."""
+    return _pixel_correction_factors(raw_payload) if normalize else None
 
 
 def _grade_on_counting_basis(reported_sets, sum_graded_sets):
@@ -525,7 +538,8 @@ class Pipeline:
         counting_basis = None
         if corrected and measurer is not None and raw_payload is not None and clustering is not None:
             counting_basis = compute_cluster_counting_basis(
-                clustering, raw_payload, correction_factors=_pixel_correction_factors(raw_payload))
+                clustering, raw_payload,
+                correction_factors=_applied_correction_factors(raw_payload, cfg.normalize))
             channel_variance = counting_basis.counting_variance
         peaks = measure_peaks(means, signal_axis, reference, measurer=measurer,
                               channel_variance=channel_variance)
@@ -617,7 +631,8 @@ class Pipeline:
         counting_nets = None
         if raw_payload is not None and clustering is not None:
             cb = counting_basis if counting_basis is not None else compute_cluster_counting_basis(
-                clustering, raw_payload, correction_factors=_pixel_correction_factors(raw_payload))
+                clustering, raw_payload,
+                correction_factors=_applied_correction_factors(raw_payload, cfg.normalize))
             photon_sum_means = ClusterMeanSpectra(
                 means=cb.photon_sums, pixel_counts=cb.pixel_counts,
                 cluster_ids=cb.cluster_ids, n_clusters=cb.n_clusters)
