@@ -86,7 +86,7 @@ def _downgrade_unconverged_reliability(reliability, unconverged_ids):
         if (cid is not None and int(cid) in ids and r.cluster_status == "reportable_estimate"):
             out.append(_dc.replace(
                 r, cluster_status="exploratory_only",
-                reasons=tuple(r.reasons) + ("matrix correction did not converge",)))
+                reasons=(*r.reasons, "matrix correction did not converge")))
         else:
             out.append(r)
     return out

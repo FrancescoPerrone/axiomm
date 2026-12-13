@@ -130,7 +130,7 @@ def test_normalize_on_variance_hand_calc_and_propagation():
     # Hand calculation of the per-channel corrected-mean counting variance at the Si peak channel.
     flat = cube.reshape(ny * nx, NE)
     M = ny * nx
-    si_ch = int(round(1.740 / SCALE))
+    si_ch = round(1.740 / SCALE)
     hand = float(np.sum(a ** 2 * flat[:, si_ch]) / (M * M))
     assert cb.counting_variance[0, si_ch] == pytest.approx(hand, rel=1e-9)
 
@@ -172,7 +172,7 @@ def test_peaks_roundtrip_preserves_uncertainty_and_detection(tmp_path):
     pset = r.peaks[0]
     write_peaks(pset, tmp_path, "qi_cb")
     back = read_peaks(tmp_path, "qi_cb")
-    for m0, m1 in zip(pset.measurements, back.measurements):
+    for m0, m1 in zip(pset.measurements, back.measurements, strict=True):
         assert m1.label == m0.label
         assert m1.net == pytest.approx(m0.net)
         assert (m1.net_sigma is None and m0.net_sigma is None) or \

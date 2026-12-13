@@ -150,7 +150,7 @@ def test_chi2_regime_threshold_must_be_positive():
 
 def test_reports_uncertainty_regime_and_expanded_sigma():
     """A good Gaussian fit is counting_limited; the expanded sigma is never below net_sigma."""
-    y, e, gain = _two_line_spectrum()
+    y, _e, gain = _two_line_spectrum()
     ms = {m.label: m for m in LocalFitMeasurer(LocalFitConfig()).measure(
         y, _Ax(y.size, gain, 0.0), {"Si": 1.740, "Fe": 6.404}).measurements}
     for lab in ("Si", "Fe"):

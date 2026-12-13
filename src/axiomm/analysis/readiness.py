@@ -158,7 +158,7 @@ class RegistrationEvidence:
 
     @classmethod
     def from_group(cls, group, *, valid_masks=None, strict: bool = False,
-                   scale_rtol: float = 1e-3, offset_atol: float = 1e-3) -> "RegistrationEvidence":
+                   scale_rtol: float = 1e-3, offset_atol: float = 1e-3) -> RegistrationEvidence:
         """Build registration evidence from a ``MultiEnergyMapGroup``.
 
         Reuses :func:`verify_registration` for the navigation-grid check. ``valid_masks`` is an
@@ -166,8 +166,8 @@ class RegistrationEvidence:
         gives the common valid support. ``strict=False`` turns a grid mismatch into a warning
         diagnostic (``verified=False``) rather than raising.
         """
-        from axiomm.analysis.fusion.registration import verify_registration
         from axiomm.analysis.errors import RegistrationError
+        from axiomm.analysis.fusion.registration import verify_registration
         try:
             diags = tuple(verify_registration(group.maps, scale_rtol=scale_rtol,
                                               offset_atol=offset_atol, strict=strict))
@@ -279,14 +279,14 @@ class ReadinessReport:
 
     def to_dict(self) -> dict:
         """A JSON-friendly dict (no numpy scalars, no dataclass instances)."""
-        def line(l: LineReadiness) -> dict:
-            return {"label": l.label, "line_kev": l.line_kev, "excitation_kev": l.excitation_kev,
-                    "edge_kev": l.edge_kev, "emission_line": l.emission_line,
-                    "excitation_eligible": l.excitation_eligible,
-                    "detection": l.detection, "net": l.net, "net_sigma": l.net_sigma,
-                    "net_over_sigma": l.net_over_sigma, "usable": l.usable,
-                    "uncertainty_regime": l.uncertainty_regime,
-                    "inconsistency": l.inconsistency, "reason": l.reason}
+        def line(ln: LineReadiness) -> dict:
+            return {"label": ln.label, "line_kev": ln.line_kev, "excitation_kev": ln.excitation_kev,
+                    "edge_kev": ln.edge_kev, "emission_line": ln.emission_line,
+                    "excitation_eligible": ln.excitation_eligible,
+                    "detection": ln.detection, "net": ln.net, "net_sigma": ln.net_sigma,
+                    "net_over_sigma": ln.net_over_sigma, "usable": ln.usable,
+                    "uncertainty_regime": ln.uncertainty_regime,
+                    "inconsistency": ln.inconsistency, "reason": ln.reason}
         reg = None
         if self.registration is not None:
             r = self.registration
@@ -302,7 +302,7 @@ class ReadinessReport:
                 {"label": a.label, "excitation_kev": a.excitation_kev,
                  "detected_eligible": list(a.detected_eligible),
                  "excitation_inconsistencies": list(a.excitation_inconsistencies),
-                 "lines": [line(l) for l in a.lines]}
+                 "lines": [line(ln) for ln in a.lines]}
                 for a in self.per_acquisition],
             "shared_lines": [
                 {"label": s.label, "line_kev": s.line_kev,
@@ -593,8 +593,8 @@ def assess_readiness(observations: Sequence[AcquisitionObservation], *,
         # Connectivity across ALL acquisitions, with the SAME link rule the joint solver propagates
         # scale along (a usable shared line OR a declared response). A link between A and B cannot
         # establish a cross-energy quantity for an acquisition no chain reaches.
-        present_sets = [{l.label for l in a.lines
-                         if l.detection == "detected" and l.excitation_eligible} for a in per_acq]
+        present_sets = [{ln.label for ln in a.lines
+                         if ln.detection == "detected" and ln.excitation_eligible} for a in per_acq]
         has_resp = [o.relative_response is not None for o in obs]
         comps_idx = link_components(link_adjacency(present_sets, has_resp))
         comp_order = sorted(comps_idx, key=min)
@@ -665,7 +665,7 @@ def assess_readiness(observations: Sequence[AcquisitionObservation], *,
                     "the comparison is limited to the common valid mask")
 
     # excitation inconsistencies are a cross-cutting limitation for every operation
-    incon = sorted({l for a in per_acq for l in a.excitation_inconsistencies})
+    incon = sorted({inc for a in per_acq for inc in a.excitation_inconsistencies})
     if incon:
         limitations.append(
             f"excitation inconsistency: {incon} detected below their edges in at least one "
@@ -688,7 +688,14 @@ def assess_readiness(observations: Sequence[AcquisitionObservation], *,
 
 
 __all__ = [
-    "OPERATIONS", "READINESS_UI_FIELDS", "CalibrationRecord", "RegistrationEvidence",
-    "LineReadiness", "AcquisitionReadiness", "SharedLineReadiness", "JointConnectivity",
-    "ReadinessReport", "assess_readiness",
+    "OPERATIONS",
+    "READINESS_UI_FIELDS",
+    "AcquisitionReadiness",
+    "CalibrationRecord",
+    "JointConnectivity",
+    "LineReadiness",
+    "ReadinessReport",
+    "RegistrationEvidence",
+    "SharedLineReadiness",
+    "assess_readiness",
 ]

@@ -17,7 +17,6 @@ from axiomm.analysis.quant.multienergy import AcquisitionObservation
 from axiomm.analysis.readiness import (
     CalibrationRecord,
     RegistrationEvidence,
-    ReadinessReport,
     assess_readiness,
 )
 
@@ -169,7 +168,7 @@ def test_detected_below_edge_flagged_as_excitation_inconsistency():
                                         CalibrationRecord("resolution", "derived")])
     acq = rep.per_acquisition[0]
     assert acq.excitation_inconsistencies == ("Fe",)
-    fe = next(l for l in acq.lines if l.label == "Fe")
+    fe = next(ln for ln in acq.lines if ln.label == "Fe")
     assert fe.inconsistency == "detected_below_edge"
     assert not fe.excitation_eligible and fe.detection == "detected"
     # a diagnostic is raised, and it NAMES candidate causes without assigning one
@@ -260,7 +259,7 @@ def test_l_line_not_falsely_flagged_below_its_l3_edge():
     acq = _obs(13.55, [_pm("Au", 5.0e4, 400, "detected", center=9.713)], label="g")
     rep = assess_readiness([acq], lines={"Au": au}, operation="line_fit", calibration=_ef_cal())
     acqr = rep.per_acquisition[0]
-    au_line = next(l for l in acqr.lines if l.label == "Au")
+    au_line = next(ln for ln in acqr.lines if ln.label == "Au")
     assert au_line.emission_line == "La"
     assert au_line.edge_kev < 13.55 < 80.0            # the L3 edge was used, not the K edge
     assert au_line.excitation_eligible and au_line.inconsistency is None
@@ -288,7 +287,7 @@ def test_bare_kev_value_still_means_k_alpha_k_edge():
     # The backward-compatible float form implies a K-alpha line checked against the K edge.
     low = _obs(2.9, [_pm("Fe", 6.7e4, 420, "detected")], label="low")
     rep = assess_readiness([low], lines={"Fe": KA["Fe"]}, operation="line_fit", calibration=_ef_cal())
-    fe = next(l for l in rep.per_acquisition[0].lines if l.label == "Fe")
+    fe = next(ln for ln in rep.per_acquisition[0].lines if ln.label == "Fe")
     assert fe.emission_line == "Ka"
     assert fe.inconsistency == "detected_below_edge"  # Fe K-edge 7.11 keV > 2.9 keV
 

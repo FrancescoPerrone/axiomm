@@ -62,9 +62,9 @@ def main() -> int:
 
     recorded = [CalibrationRecord("energy_scale", "recorded", detail="0.01 keV/channel"),
                 CalibrationRecord("resolution", "derived", detail="calibrated SDD sigma(E)")]
-    full = recorded + [CalibrationRecord("detector_stack", "recorded"),
-                       CalibrationRecord("incident_geometry", "recorded"),
-                       CalibrationRecord("matrix", "recorded")]
+    full = [*recorded, CalibrationRecord("detector_stack", "recorded"),
+            CalibrationRecord("incident_geometry", "recorded"),
+            CalibrationRecord("matrix", "recorded")]
     reg = RegistrationEvidence(verified=True, common_valid_pixels=255, total_pixels=255,
                                detail="navigation grid verified; full common valid support")
 

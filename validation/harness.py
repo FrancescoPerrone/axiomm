@@ -7,10 +7,9 @@ from __future__ import annotations
 
 import time
 
-import numpy as np
-
 import generator
 import metrics
+import numpy as np
 import oracle
 import protocol
 
@@ -178,10 +177,10 @@ def run_c3() -> dict:
     o_ref = ElementRef("O", 0.525, 15.999, 8, None, "Ka")
     axi = quantify(pset, kfs, [*refs, o_ref], reference_name="c3").wt_percent_element
     order = els
-    I = [nets[e] for e in order]
+    intens = [nets[e] for e in order]
     kk = [k[e] for e in order]
-    ofr = oracle.oracle_fractions(I, kk)
-    exfr = oracle.exspy_fractions(I, kk)
+    ofr = oracle.oracle_fractions(intens, kk)
+    exfr = oracle.exspy_fractions(intens, kk)
 
     ratios = {}
     all_pass = analytic["oracle_pass"] and analytic["exspy_pass"]
@@ -201,8 +200,11 @@ def run_c3() -> dict:
 
 # -- small single-energy fixture for C6/C7/C8 --------------------------------
 def _fixture():
-    from axiomm.analysis.mineralogy.reference import (ElementRef, MineralEndmember,
-                                                      MineralogyReference)
+    from axiomm.analysis.mineralogy.reference import (
+        ElementRef,
+        MineralEndmember,
+        MineralogyReference,
+    )
     from axiomm.io.converters.models import AxiommSignalPayload, AxisSpec
     ny, nx, ne = 6, 8, 400
     rng = np.random.default_rng(0)

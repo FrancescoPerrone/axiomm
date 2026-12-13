@@ -109,7 +109,7 @@ def _write_summary(r: dict, mode: str) -> None:
                  f"{'PASS' if c1['pass'] else 'FAIL'}** ({c1['detail']})\n")
     else:
         m = c1["proposed_margin"]
-        L.append(f"\n**Proposed C1 margin:** "
+        L.append("\n**Proposed C1 margin:** "
                  + (f"{m:.0%} ({c1['margin_detail']})" if m is not None else "no margin supported") + "\n")
 
     c2 = r["C2"]
