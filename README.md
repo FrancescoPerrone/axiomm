@@ -491,10 +491,11 @@ If you intend to develop or run the test suite:
 pytest
 ```
 
-At the counting-basis repair baseline (commit `51e33ce`) the suite ran **1,138 passed,
+At the promoted development baseline (commit `ab42b60`) the suite ran **1,147 passed,
 2 skipped, 4 deselected** locally; CI then runs `ruff check` plus the pytest matrix on
-Python 3.10 / 3.11 / 3.12 (the CI badge above reflects the live result on
-`v1-composition-rules`).
+Python 3.10 / 3.11 / 3.12, a dependency-rich xraylib/fisx job, and a Sphinx docs build
+(the CI badge above reflects the live result on `v1-composition-rules`, where ongoing
+development continues).
 
 ## Documentation
 
