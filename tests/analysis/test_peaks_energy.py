@@ -39,3 +39,24 @@ def test_unknown_units_raise_no_silent_default():
         resolve_energy_axis(_axis(5, 0.01, units="channel"), 5)
     with pytest.raises(PayloadValidationError, match="not recognised"):
         resolve_energy_axis(AxisSpec("Energy", "signal", 5, units=None, scale=0.01), 5)
+
+
+# --- U02.01 Finding 4: finite, positive increment + finite offset ----------
+
+@pytest.mark.parametrize("bad", [0.0, -0.01, float("nan"), float("inf")])
+def test_nonpositive_or_nonfinite_scale_raises(bad):
+    with pytest.raises(PayloadValidationError, match="finite, positive"):
+        resolve_energy_axis(_axis(4, bad), 4)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_nonfinite_offset_raises(bad):
+    with pytest.raises(PayloadValidationError, match="offset must be finite"):
+        resolve_energy_axis(_axis(4, 0.01, offset=bad), 4)
+
+
+def test_nonzero_offset_builds_shifted_grid():
+    """A nonzero (incl. negative) intercept shifts the whole axis; it is valid."""
+    e = resolve_energy_axis(_axis(4, 0.0125, offset=-0.25), 4)
+    np.testing.assert_allclose(e, [-0.25, -0.2375, -0.225, -0.2125])
+    assert np.all(np.diff(e) > 0)

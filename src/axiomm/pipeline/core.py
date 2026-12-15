@@ -14,7 +14,13 @@ from pathlib import Path
 
 import numpy as np
 
-from axiomm.analysis.clustering import GMMClusterer, GMMConfig, compute_cluster_means
+from axiomm.analysis.clustering import (
+    GMMClusterer,
+    GMMConfig,
+    compute_cluster_counting_basis,
+    compute_cluster_means,
+)
+from axiomm.analysis.clustering.models import ClusterMeanSpectra
 from axiomm.analysis.errors import AnalysisDependencyError, PayloadValidationError
 from axiomm.analysis.models import Diagnostic
 from axiomm.analysis.peaks import measure_peaks
@@ -65,6 +71,106 @@ def _refine_observation(obs, eligibility):
         if out.get(sym, "not_measured") == "not_measured":
             out[sym] = reason
     return out
+
+
+def _downgrade_unconverged_reliability(reliability, unconverged_ids):
+    """Downgrade a non-converged corrected cluster from ``reportable_estimate`` to
+    ``exploratory_only`` so matching cannot make a confident assignment from it. Converged
+    clusters keep their status. Cluster id 0 is handled by an explicit None check, never by
+    truthiness (``0`` is a valid id)."""
+    import dataclasses as _dc
+    ids = set(unconverged_ids)
+    out = []
+    for r in reliability:
+        cid = r.cluster_id
+        if (cid is not None and int(cid) in ids and r.cluster_status == "reportable_estimate"):
+            out.append(_dc.replace(
+                r, cluster_status="exploratory_only",
+                reasons=(*r.reasons, "matrix correction did not converge")))
+        else:
+            out.append(r)
+    return out
+
+
+def _pixel_correction_factors(raw_payload):
+    """Per-pixel known correction factor ``a_r`` the normalisation applies (``a_r = median/divisor``,
+    clamped to 1 for a bad divisor — the inverse of ``_normalize_payload``'s ``scaled``). Returns a
+    flat array, or ``None`` when there is no usable ``intensity_norm`` (then the reported intensity is
+    the raw cluster mean and ``a_r = 1`` uniformly)."""
+    norm = getattr(raw_payload, "intensity_norm", None)
+    if norm is None:
+        return None
+    data = np.asarray(raw_payload.data)
+    norm = np.asarray(norm, dtype=np.float64)
+    if norm.ndim != 2 or norm.shape != data.shape[:2]:
+        return None
+    median = np.nanmedian(norm)
+    if not np.isfinite(median) or median <= 0:
+        return None
+    scaled = norm / median
+    usable = np.isfinite(scaled) & (scaled > 0)
+    a = np.where(usable, 1.0 / np.where(usable, scaled, 1.0), 1.0)
+    return a.reshape(-1)
+
+
+def _applied_correction_factors(raw_payload, normalize):
+    """The per-pixel correction factor ``a_r`` the REPORTED cluster-mean intensity actually carries.
+
+    The counting variance must follow the transformation *applied to the reported net*, not a divisor
+    that merely exists in metadata. When monitor normalisation ran (``normalize=True``) the reported
+    intensity is ``Sum_r a_r X_r / M`` with ``a_r = median/divisor`` (:func:`_pixel_correction_factors`),
+    so the variance is ``Sum_r a_r^2 X_r / M^2``. When normalisation did NOT run (``normalize=False``)
+    the reported intensity is the raw cluster mean ``Sum_r X_r / M`` — ``a_r = 1`` uniformly (``None``) —
+    even if the payload still carries an ``intensity_norm`` that was never applied. Returning the
+    normalisation-consistent factors keeps ``net_sigma`` the standard uncertainty of the net as reported."""
+    return _pixel_correction_factors(raw_payload) if normalize else None
+
+
+def _grade_on_counting_basis(reported_sets, sum_graded_sets):
+    """Grade detection on the RAW SUMMED photons while keeping the reported intensity's own
+    standard uncertainty.
+
+    ``reported_sets`` are measured on the (normalised) cluster means WITH the corrected-mean counting
+    variance, so their ``net`` is the reported intensity and ``net_sigma`` is that intensity's 1-sigma
+    on its own basis (``net_sigma/net`` valid). ``sum_graded_sets`` are measured on the summed photons
+    (Poisson), so their grade carries the full sqrt(M) counting evidence. We take ``detection`` from
+    the sum and record its ``net/net_sigma`` as ``detection_significance`` — the raw-count evidence is
+    kept EXPLICITLY SEPARATE from the reported ``net_sigma`` (never a raw sigma divided by a
+    normalised net). The uncertainty family (net_sigma, expanded, regime, chi2) stays the reported
+    fit's, so it remains mutually consistent and in the reported intensity's units."""
+    sum_by_cid = {ss.cluster_id: {m.label: m for m in ss.measurements} for ss in sum_graded_sets}
+    out = []
+    for rs in reported_sets:
+        summap = sum_by_cid.get(rs.cluster_id, {})
+        new_ms = []
+        for m in rs.measurements:
+            sg = summap.get(m.label)
+            if sg is not None:
+                sig = (sg.net / sg.net_sigma) if (sg.net_sigma and sg.net_sigma > 0) else None
+                new_ms.append(dataclasses.replace(
+                    m, detection=sg.detection, detection_significance=sig))
+            else:
+                new_ms.append(m)
+        out.append(dataclasses.replace(rs, measurements=tuple(new_ms)))
+    return tuple(out)
+
+
+def _unquantifiable_cluster(peakset, reference_element, reason):
+    """An explicit, usable result for a cluster that cannot be quantified (e.g. its reference line is
+    not detected): empty composition with the reason recorded, so a map workflow keeps the cluster
+    rather than crashing the whole run."""
+    from axiomm.analysis.models import AnalysisProvenance
+    from axiomm.analysis.quant.models import QuantResult
+    status = {m.label: ("not_measured" if m.detection in ("below_detection", "measured_zero")
+                        else "invalid") for m in peakset.measurements}
+    prov = AnalysisProvenance(tool="quant", backend="cliff_lorimer", params={
+        "composition_correction": {"requested_mode": "matrix_corrected", "applied_mode": "none",
+                                   "status": "reference_unusable", "reason": reason}})
+    return QuantResult(
+        net_intensities={m.label: m.net for m in peakset.measurements},
+        wt_percent_element={}, wt_percent_oxide={}, reference_element=reference_element,
+        observation_status=status, cluster_id=peakset.cluster_id, provenance=prov,
+        diagnostics=[Diagnostic("warning", "composition_reference_unusable", reason)])
 
 
 class Pipeline:
@@ -410,24 +516,137 @@ class Pipeline:
     def _quantify_and_match(self, payload, means, reference, cfg, diagnostics,
                             *, raw_payload=None, clustering=None):
         cations, signal_axis = self._cations_for_quant(payload, reference, cfg, diagnostics)
-        peaks = measure_peaks(means, signal_axis, reference)
+        rules = getattr(cfg, "composition_rules", None)
+        corrected = rules is not None and getattr(rules, "kfactor_mode", None) == "matrix_corrected"
+        # The corrected (semi-quant accuracy) path uses the constrained local-fit extractor by
+        # default: a fixed energy window captures an energy-dependent fraction of each line and
+        # biases cation ratios; the local fit removes that. The default/uncorrected path keeps the
+        # frozen net-intensity extractor (so its composition is unchanged).
+        measurer = None
+        if corrected and getattr(rules, "peak_extraction", "net_window") == "local_fit":
+            from axiomm.analysis.peaks.local_fit import LocalFitConfig, LocalFitMeasurer
+            measurer = LocalFitMeasurer(LocalFitConfig(
+                noise_kev=rules.resolution_noise_kev, fano=rules.resolution_fano,
+                window_sigma=rules.peak_fit_window_sigma,
+                detection_z=getattr(rules, "detection_z", 3.0)))
+        # The monitor-normalized cluster means no longer have per-channel variance equal to their
+        # counts. When a raw payload is available (corrected/local-fit path), build the counting basis
+        # and (1) give the reported-intensity fit its corrected-mean counting variance so net_sigma is
+        # the reported net's own 1-sigma, and (2) grade detection on the RAW SUMMED photons (full
+        # sqrt(M) counting evidence). The quantified net stays the normalized intensity.
+        channel_variance = None
+        counting_basis = None
+        if corrected and measurer is not None and raw_payload is not None and clustering is not None:
+            counting_basis = compute_cluster_counting_basis(
+                clustering, raw_payload,
+                correction_factors=_applied_correction_factors(raw_payload, cfg.normalize))
+            channel_variance = counting_basis.counting_variance
+        peaks = measure_peaks(means, signal_axis, reference, measurer=measurer,
+                              channel_variance=channel_variance)
+        if counting_basis is not None:
+            photon_sum_means = ClusterMeanSpectra(
+                means=counting_basis.photon_sums, pixel_counts=counting_basis.pixel_counts,
+                cluster_ids=counting_basis.cluster_ids, n_clusters=counting_basis.n_clusters)
+            sum_graded = measure_peaks(photon_sum_means, _signal_axis(raw_payload), reference,
+                                       measurer=measurer)
+            peaks = _grade_on_counting_basis(peaks, sum_graded)
 
-        k = compute_k_factors(reference.element_refs(cations),
-                              excitation_kev=cfg.beam_energy_kev, reference=cfg.reference_element)
         quant_elements = self._quant_elements(reference, reference.element_refs(cations))
-        quant = quantify_cluster_means(list(peaks), k, quant_elements, reference_name=reference.name)
-        # The net-count floor is a counting-statistics screen, so grade it on the RAW
-        # (un-normalized) net counts, not the monitor-normalized quant intensities whose
-        # magnitude no longer reflects how many photons were counted (#4). The weight
-        # percents still come from the normalized quant.
+        if corrected:
+            # Opt-in matrix/detector-corrected composition. The frozen uncorrected
+            # path (else branch) is unchanged. Each cluster's peak set is quantified
+            # with its own iteratively refined effective k-factors.
+            from axiomm.analysis.quant import quantify_matrix_corrected
+            quant_list, k, unconverged, sec_unavailable, ref_unusable = [], None, [], [], []
+            for ps in peaks:
+                _cid = getattr(ps, "cluster_id", None)            # explicit None check: cluster 0 is valid
+                _cid = int(_cid) if _cid is not None else -1
+                try:
+                    qc, k, info = quantify_matrix_corrected(
+                        ps, quant_elements, excitation_kev=cfg.beam_energy_kev,
+                        reference=cfg.reference_element, rules=rules)
+                except PayloadValidationError as exc:
+                    # This cluster cannot be quantified (e.g. its reference line is not detected here).
+                    # Return an explicit unavailable result for THIS cluster instead of failing the
+                    # whole map; a neighbouring cluster with a usable reference is unaffected.
+                    quant_list.append(_unquantifiable_cluster(ps, cfg.reference_element, str(exc)))
+                    ref_unusable.append((_cid, str(exc)))
+                    continue
+                quant_list.append(qc)
+                if not info.get("converged", True):
+                    unconverged.append((_cid, info.get("final_max_delta_wt%")))
+                sec = info.get("secondary_fluorescence")
+                if sec is not None and not sec.get("applied", True):
+                    # secondary fluorescence was requested but a per-line fisx calculation was
+                    # unavailable; the correction was NOT applied (no silent unity) — record it.
+                    bad = sorted(s for s, st in sec.get("enhancement_status", {}).items()
+                                 if st == "unavailable")
+                    sec_unavailable.append((_cid, bad))
+            quant = tuple(quant_list)
+            if k is None:
+                k = compute_k_factors(reference.element_refs(cations),
+                                      excitation_kev=cfg.beam_energy_kev, reference=cfg.reference_element)
+            diagnostics.append(Diagnostic(
+                "info", "composition_matrix_corrected",
+                f"matrix-corrected composition (opt-in, {len(quant)} clusters); "
+                "detector/geometry parameters are declared assumptions, not metadata — "
+                "semi-quantitative, not standards-validated."))
+            unconverged_ids = ({cid for cid, _ in unconverged} | {cid for cid, _ in sec_unavailable}
+                               | {cid for cid, _ in ref_unusable})
+            if ref_unusable:
+                diagnostics.append(Diagnostic(
+                    "warning", "composition_reference_unusable",
+                    f"the reference line was not usable for {len(ref_unusable)} cluster(s); those "
+                    "clusters return an explicit unavailable composition (exploratory only) and the "
+                    "rest of the map is unaffected."))
+            if unconverged:
+                # Explicit signal: the self-consistent loop did not converge for some clusters.
+                # The composition is still returned (as exploratory only), never as a reportable
+                # corrected estimate, and cannot drive a confident mineral assignment (below).
+                diagnostics.append(Diagnostic(
+                    "warning", "composition_correction_not_converged",
+                    f"matrix correction did not converge for {len(unconverged)} cluster(s) "
+                    f"(max residual wt% {max((d for _, d in unconverged if d is not None), default=float('nan')):.3g}); "
+                    "their corrected composition is exploratory only — raise iterations or widen tol."))
+            if sec_unavailable:
+                # Secondary fluorescence was requested but could not be computed for some clusters;
+                # the correction was not applied there. Those clusters are exploratory only (never a
+                # reportable corrected estimate), exactly as for non-convergence.
+                lines = sorted({s for _, bad in sec_unavailable for s in bad})
+                diagnostics.append(Diagnostic(
+                    "warning", "secondary_fluorescence_unavailable",
+                    f"secondary-fluorescence enhancement could not be computed for "
+                    f"{len(sec_unavailable)} cluster(s) (line(s): {', '.join(lines) or 'n/a'}); the "
+                    "correction was not applied and their corrected composition is exploratory only."))
+        else:
+            unconverged_ids = set()
+            k = compute_k_factors(reference.element_refs(cations),
+                                  excitation_kev=cfg.beam_energy_kev, reference=cfg.reference_element)
+            quant = quantify_cluster_means(list(peaks), k, quant_elements, reference_name=reference.name)
+        # The net-count floor is a counting-statistics screen — "how many photons were counted" — so
+        # grade it on the RAW SUMMED photons over the cluster's valid pixels, NOT the per-pixel raw
+        # mean (which ignores sqrt(M)) nor the monitor-normalized quant intensities (whose magnitude
+        # no longer reflects counted photons). The weight percents still come from the normalized
+        # quant; only the floor's counting basis is the summed photons.
         counting_nets = None
         if raw_payload is not None and clustering is not None:
-            raw_means = compute_cluster_means(clustering, raw_payload)
+            cb = counting_basis if counting_basis is not None else compute_cluster_counting_basis(
+                clustering, raw_payload,
+                correction_factors=_applied_correction_factors(raw_payload, cfg.normalize))
+            photon_sum_means = ClusterMeanSpectra(
+                means=cb.photon_sums, pixel_counts=cb.pixel_counts,
+                cluster_ids=cb.cluster_ids, n_clusters=cb.n_clusters)
             counting_nets = {int(ps.cluster_id): {m.label: m.net for m in ps.measurements}
-                             for ps in measure_peaks(raw_means, _signal_axis(raw_payload), reference)}
+                             for ps in measure_peaks(photon_sum_means, _signal_axis(raw_payload),
+                                                     reference)}
         reliability = assess_cluster_reliability(
             list(quant), means, config=cfg.reliability or ReliabilityConfig(),
             counting_nets=counting_nets)
+        # Downstream enforcement of correction failure: a non-converged corrected cluster can never
+        # be a 'reportable_estimate' (so matching cannot make a confident assignment from it); it is
+        # downgraded to 'exploratory_only', preserving the exploratory composition.
+        if unconverged_ids:
+            reliability = _downgrade_unconverged_reliability(reliability, unconverged_ids)
 
         from axiomm.analysis.mineralogy.match import MatchConfig, match_clusters
         minerals = match_clusters(list(quant), reference, reliabilities=list(reliability),
@@ -442,6 +661,15 @@ class Pipeline:
         single-payload path (``run`` above) is untouched."""
         from axiomm.analysis.fusion import verify_registration
         cfg = self.config
+        # The opt-in matrix-corrected composition is validated only for the single-energy
+        # path. Rather than silently apply the uncorrected quant when the user asked for
+        # the correction, fail clearly on the multi-energy/fused path (explicit, not silent).
+        rules = getattr(cfg, "composition_rules", None)
+        if rules is not None and getattr(rules, "kfactor_mode", None) == "matrix_corrected":
+            raise PayloadValidationError(
+                "composition_rules kfactor_mode='matrix_corrected' is not supported on the "
+                "multi-energy/fused path (it is validated for single-energy only). Run a "
+                "single-energy map, or omit composition_rules (uncorrected) for fusion.")
         diagnostics: list[Diagnostic] = []
         diagnostics += verify_registration(group)   # raises RegistrationError on a grid mismatch
 
@@ -625,16 +853,24 @@ class Pipeline:
                 _signal_axis(payload), reference))
             for e, payload in payloads.items()
         }
-        # Raw (un-normalized) net counts per energy for the COUNTING-STATISTICS screen (#4):
-        # reliability's net-count floor and the bridge eligibility are counting screens, so
-        # they must read the raw source counts, not the monitor-normalized intensities that
-        # are fused into the quant. Same valid masks as the quant means, each map on its axis.
+        # Raw net counts per energy for the COUNTING-STATISTICS screen (#4): reliability's net-count
+        # floor and the bridge eligibility are counting screens ("how many photons were counted"), so
+        # they read the RAW SUMMED photons over each cluster's valid pixels (full sqrt(M) counting
+        # evidence) — not the per-pixel raw mean, nor the monitor-normalized intensities fused into the
+        # quant. Same valid masks as the quant means, each map on its own axis.
         raw_by_e = {em.excitation_kev: em.payload for em in group}
+
+        def _summed_photon_peaks(raw_payload, e):
+            cb = compute_cluster_counting_basis(
+                clustering, raw_payload, valid_mask=quant_masks.get(e),
+                correction_factors=_pixel_correction_factors(raw_payload))
+            sums = ClusterMeanSpectra(means=cb.photon_sums, pixel_counts=cb.pixel_counts,
+                                      cluster_ids=cb.cluster_ids, n_clusters=cb.n_clusters)
+            return measure_peaks(sums, _signal_axis(raw_payload), reference)
+
         per_energy_raw = {
             e: {int(ps.cluster_id): {m.label: m.net for m in ps.measurements}
-                for ps in measure_peaks(
-                    compute_cluster_means(clustering, raw_by_e[e], valid_mask=quant_masks.get(e)),
-                    _signal_axis(raw_by_e[e]), reference)}
+                for ps in _summed_photon_peaks(raw_by_e[e], e)}
             for e in payloads
         }
         rel_cfg = cfg.reliability or ReliabilityConfig()
@@ -745,7 +981,16 @@ class Pipeline:
                 "fusion_cross_cal": c.fusion_cross_cal,
                 "bridge_dispersion_limit": c.bridge_dispersion_limit,
                 "bridge_low_confidence": c.bridge_low_confidence,
-                "energy_selection": _stage_name(c.energy_selection, "best_excited")}
+                "energy_selection": _stage_name(c.energy_selection, "best_excited"),
+                # effective composition rules (None = frozen uncorrected default); recorded
+                # so a run reproduces and the report/exports carry the correction settings.
+                "composition_rules": (dataclasses.asdict(c.composition_rules)
+                                      if c.composition_rules is not None else None),
+                # readable {setting: {value, source}} for the instrument geometry, so the
+                # report/exports show each value's origin (user / metadata / assumption).
+                "composition_geometry_provenance": (
+                    c.composition_rules.geometry_provenance()
+                    if getattr(c.composition_rules, "geometry_provenance", None) else None)}
 
     def _provenance(self, cfg, decomp, clustering, reference, policy=None,
                     *, fusion_experimental=None) -> dict:

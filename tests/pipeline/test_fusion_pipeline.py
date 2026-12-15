@@ -129,6 +129,361 @@ def test_single_energy_quant_provenance_has_no_cross_energy_keys():
     assert "cross_energy_scale" not in params and "cross_energy_status" not in params
 
 
+def test_composition_rules_recorded_in_config_dict_and_round_trips(tmp_path):
+    """The opt-in correction's effective rules must reach provenance so a run reproduces
+    and the report/exports carry them; None stays None (frozen default)."""
+    pytest.importorskip("sklearn")
+    pytest.importorskip("xraylib")
+    from axiomm.analysis.quant import CompositionRules
+    from axiomm.pipeline import load_result
+    assert Pipeline(reference=_ref())._config_dict()["composition_rules"] is None
+    rules = CompositionRules(kfactor_mode="matrix_corrected", reference_element="Si",
+                             detector_air_mm=4.0)
+    pipe = Pipeline(groups=2, components=4, seed=0, reference=_ref(), reference_element="Si",
+                    beam_energy_kev=13.55, composition_rules=rules)
+    cfg = pipe._config_dict()["composition_rules"]
+    assert cfg["kfactor_mode"] == "matrix_corrected" and cfg["detector_air_mm"] == 4.0
+    # survives save/load on a real single-energy run and is recorded in the result config
+    r = pipe.run(_map(0))
+    assert any(d.code == "composition_matrix_corrected" for d in r.diagnostics)
+    r.save(tmp_path / "out")
+    loaded = load_result(tmp_path / "out").config["composition_rules"]
+    assert loaded["kfactor_mode"] == "matrix_corrected" and loaded["detector_air_mm"] == 4.0
+
+
+def _ref_overlap():
+    """A reference with Ba La (4.47) overlapping Ti Ka (4.51) — below detector resolution."""
+    from axiomm.analysis.mineralogy.reference import (
+        ElementRef,
+        MineralEndmember,
+        MineralogyReference,
+    )
+    els = {
+        "O": ElementRef("O", 0.525, 15.999, 8, None, "Ka"),
+        "Si": ElementRef("Si", 1.740, 28.085, 14, ("SiO2", 1, 2), "Ka"),
+        "Ca": ElementRef("Ca", 3.690, 40.078, 20, ("CaO", 1, 1), "Ka"),
+        "Ti": ElementRef("Ti", 4.510, 47.867, 22, ("TiO2", 1, 2), "Ka"),
+        "Ba": ElementRef("Ba", 4.466, 137.33, 56, ("BaO", 1, 1), "La"),
+        "Fe": ElementRef("Fe", 6.404, 55.845, 26, ("FeO", 1, 1), "Ka"),
+    }
+    minerals = (MineralEndmember("Rutile", "oxide", {"Ti": 1, "O": 2}, None, "i", basis="atom_counts"),)
+    return MineralogyReference(name="ov", version="1", elements=els, minerals=minerals,
+                              structural_exclude=frozenset({"O"}), family_display={"oxide": "Ox"})
+
+
+def _map_with_ti(seed=0, ny=8, nx=10, ne=600):
+    """Like _map but with a STRONG, genuinely-present Ti line (and Ca/Fe), so the overlap test
+    exercises overlap resolution rather than the detection screen on a noise-only Ti."""
+    rng = np.random.default_rng(seed)
+    e = np.arange(ne) * 0.02
+    cube = np.full((ny, nx, ne), 2.0)
+
+    def add(sl, lines):
+        for cen, amp in lines:
+            cube[sl] += amp * np.exp(-((e - cen) ** 2) / (2 * 0.05 ** 2))
+
+    add((slice(None),), [(1.740, 4000), (3.690, 8000), (4.510, 6000), (6.404, 20000)])  # Si Ca Ti Fe
+    cube = rng.poisson(np.clip(cube, 0, None)).astype(float)
+    axes = (
+        AxisSpec("y", "navigation", ny, units="µm", scale=1.0, offset=0.0, index_in_array=0),
+        AxisSpec("x", "navigation", nx, units="µm", scale=1.0, offset=0.0, index_in_array=1),
+        AxisSpec("Energy", "signal", ne, units="keV", scale=0.02, offset=0.0, index_in_array=2),
+    )
+    return AxiommSignalPayload(data=cube, axes=axes, signal_kind="signal1d",
+                               intensity_norm=np.full((ny, nx), 100.0))
+
+
+def test_ambiguous_overlap_is_flagged_and_not_silently_quantified():
+    """Ti Ka and Ba La overlap below resolution: the corrected pipeline must flag `line_overlap`
+    and quantify NEITHER (never invent a confident Ti or Ba from the blended peak)."""
+    pytest.importorskip("sklearn")
+    pytest.importorskip("xraylib")
+    from axiomm.analysis.quant import CompositionRules
+    rules = CompositionRules(kfactor_mode="matrix_corrected", reference_element="Ca")
+    r = Pipeline(groups=1, components=3, seed=0, reference=_ref_overlap(), reference_element="Ca",
+                 beam_energy_kev=13.55, composition_rules=rules).run(_map_with_ti(0))
+    assert any(d.code == "line_overlap" for d in r.diagnostics)
+    for q in r.quantification:
+        assert "Ti" not in q.wt_percent_element and "Ba" not in q.wt_percent_element
+    # excluding the interferent (as the diagnostic advises) resolves the other line; with a genuine,
+    # DETECTED Ti peak present it is then quantified (a noise-only Ti would stay below detection).
+    r2 = Pipeline(groups=1, components=3, seed=0, reference=_ref_overlap(), reference_element="Ca",
+                  beam_energy_kev=13.55, exclude_elements={"Ba"}, composition_rules=rules).run(_map_with_ti(0))
+    assert any("Ti" in q.wt_percent_element for q in r2.quantification)
+
+
+def test_corrected_mode_uses_local_fit_extractor_by_default():
+    """The corrected path selects the constrained local-fit extractor; its backend reaches the
+    quant provenance. The default/uncorrected path keeps net_intensity."""
+    pytest.importorskip("sklearn")
+    pytest.importorskip("xraylib")
+    from axiomm.analysis.quant import CompositionRules
+    rules = CompositionRules(kfactor_mode="matrix_corrected", reference_element="Si")
+    r = Pipeline(groups=2, components=4, seed=0, reference=_ref(), reference_element="Si",
+                 beam_energy_kev=13.55, composition_rules=rules).run(_map(0))
+    # the corrected run records the local_fit extractor in config (default for corrected mode)
+    assert r.config["composition_rules"]["peak_extraction"] == "local_fit"
+    assert any(d.code == "composition_matrix_corrected" for d in r.diagnostics)
+    # opting out reproduces the net-window extractor without error
+    rules2 = CompositionRules(kfactor_mode="matrix_corrected", reference_element="Si",
+                              peak_extraction="net_window")
+    r2 = Pipeline(groups=2, components=4, seed=0, reference=_ref(), reference_element="Si",
+                  beam_energy_kev=13.55, composition_rules=rules2).run(_map(0))
+    assert r2.config["composition_rules"]["peak_extraction"] == "net_window"
+
+
+def test_corrected_composition_reaches_reliability_and_matching(tmp_path):
+    """The CORRECTED composition (not the uncorrected one) is what gets graded and matched:
+    the result's quant wt% equals a standalone matrix-corrected quant of the same clusters."""
+    pytest.importorskip("sklearn")
+    pytest.importorskip("xraylib")
+    from axiomm.analysis.quant import CompositionRules
+    rules = CompositionRules(kfactor_mode="matrix_corrected", reference_element="Si")
+    r = Pipeline(groups=2, components=4, seed=0, reference=_ref(), reference_element="Si",
+                 beam_energy_kev=13.55, composition_rules=rules).run(_map(0))
+    assert any(d.code == "composition_matrix_corrected" for d in r.diagnostics)
+    # every quantified cluster has a reliability grade and a mineral match computed FROM it
+    assert r.reliability is not None and len(r.reliability) == len(r.quantification)
+    assert r.minerals is not None and len(r.minerals) == len(r.quantification)
+
+
+def test_geometry_provenance_round_trips_through_save_load(tmp_path):
+    """Per-setting value+source survives save/load and appears in the result config."""
+    pytest.importorskip("sklearn")
+    pytest.importorskip("xraylib")
+    from axiomm.analysis.quant import CompositionRules
+    from axiomm.pipeline import load_result
+    rules = CompositionRules.resolve(kfactor_mode="matrix_corrected", reference_element="Si",
+                                     user={"takeoff_deg": 55.0},
+                                     metadata={"detector_air_mm": 2.0})
+    r = Pipeline(groups=2, components=4, seed=0, reference=_ref(), reference_element="Si",
+                 beam_energy_kev=13.55, composition_rules=rules).run(_map(0))
+    gp = r.config["composition_geometry_provenance"]
+    assert gp["takeoff_deg"] == {"value": 55.0, "unit": "deg", "source": "user"}
+    assert gp["detector_air_mm"] == {"value": 2.0, "unit": "mm", "source": "metadata"}
+    # extraction mode + resolution model + their units survive into the config too
+    assert gp["peak_extraction"]["value"] == "local_fit" and gp["peak_extraction"]["unit"] == "mode"
+    assert gp["resolution_noise_kev"]["unit"] == "keV"
+    r.save(tmp_path / "out")
+    gp2 = load_result(tmp_path / "out").config["composition_geometry_provenance"]
+    assert gp2["takeoff_deg"]["source"] == "user" and gp2["detector_air_mm"]["source"] == "metadata"
+    assert gp2["takeoff_deg"]["unit"] == "deg" and gp2["peak_extraction"]["value"] == "local_fit"
+
+
+def test_downgrade_unconverged_reliability_handles_cluster_zero_and_mixed():
+    """Cluster id 0 is a valid id (the old `int(cid or -1)` mapped it to -1): a non-converged,
+    otherwise-reportable cluster 0 must be downgraded; a converged reportable cluster must keep
+    its status (mixed case)."""
+    from axiomm.analysis.quant.reliability import ReliabilityReport
+    from axiomm.pipeline.core import _downgrade_unconverged_reliability
+    rels = [
+        ReliabilityReport(cluster_status="reportable_estimate", element_status={}, reasons=(), cluster_id=0),
+        ReliabilityReport(cluster_status="reportable_estimate", element_status={}, reasons=(), cluster_id=1),
+        ReliabilityReport(cluster_status="exploratory_only", element_status={}, reasons=(), cluster_id=2),
+    ]
+    out = _downgrade_unconverged_reliability(rels, unconverged_ids={0})   # only cluster 0 failed
+    by_id = {r.cluster_id: r for r in out}
+    assert by_id[0].cluster_status == "exploratory_only"                  # cluster 0 downgraded (not -1)
+    assert "matrix correction did not converge" in by_id[0].reasons
+    assert by_id[1].cluster_status == "reportable_estimate"              # converged cluster kept
+    assert by_id[2].cluster_status == "exploratory_only"                # untouched
+
+
+def test_secondary_correction_record_reaches_provenance_and_round_trips(tmp_path):
+    """Item 4: the full per-cluster correction record (applied mode, backend, transitions,
+    enhancement factors/status, effective sensitivities, instrument assumptions) reaches the quant
+    provenance through a PUBLIC Pipeline run, survives save/load, and the report builds."""
+    pytest.importorskip("sklearn")
+    pytest.importorskip("xraylib")
+    pytest.importorskip("fisx")
+    from axiomm.analysis.quant import CompositionRules
+    from axiomm.pipeline import load_result
+    rules = CompositionRules(kfactor_mode="matrix_corrected", reference_element="Si",
+                             secondary_fluorescence=True)
+    r = Pipeline(groups=2, components=4, seed=0, reference=_ref(), reference_element="Si",
+                 beam_energy_kev=13.55, composition_rules=rules).run(_map(0))
+    rec = r.quantification[0].provenance.params["composition_correction"]
+    assert rec["requested_mode"] == "matrix_corrected" and rec["secondary_requested"] is True
+    assert set(rec["effective_sensitivities"]) >= {"Si"}
+    assert rec["instrument_assumptions"]["takeoff_deg"]["unit"] == "deg"
+    if rec["secondary_applied"]:                              # applied where a matrix was present
+        assert "fisx" in rec["secondary_fluorescence"]["backend"]
+        assert rec["applied_mode"] == "matrix_corrected+secondary_fluorescence"
+    # machine-readable export round-trip preserves the record
+    r.save(tmp_path / "out")
+    rec2 = load_result(tmp_path / "out").quantification[0].provenance.params["composition_correction"]
+    assert rec2["requested_mode"] == "matrix_corrected"
+    assert rec2["instrument_assumptions"]["takeoff_deg"]["unit"] == "deg"
+    # report builds with secondary enabled AND its content reflects the actual correction mode
+    assert (tmp_path / "out").exists()
+    report = r.write_report(tmp_path / "report.html", overwrite=True)
+    assert report.stat().st_size > 0
+    html = report.read_text().lower()
+    assert "matrix" in html and "corrected" in html           # not mislabelled 'uncorrected'
+    if rec["secondary_applied"]:
+        assert "secondary fluorescence" in html
+
+
+def test_undetected_reference_in_one_cluster_does_not_crash_the_map():
+    """A usable map workflow: when the reference line is not detected in ONE cluster, that cluster
+    returns an explicit unavailable composition (exploratory) while clusters with a usable reference
+    are still quantified — the whole run does not raise."""
+    pytest.importorskip("sklearn")
+    pytest.importorskip("xraylib")
+    from axiomm.analysis.quant import CompositionRules
+    # _map upper half has Ca (3.69), lower half has none; with reference="Ca" the Ca-free cluster
+    # cannot be quantified while the Ca-bearing one can.
+    rules = CompositionRules(kfactor_mode="matrix_corrected", reference_element="Ca")
+    r = Pipeline(groups=2, components=4, seed=0, reference=_ref(), reference_element="Ca",
+                 beam_energy_kev=13.55, composition_rules=rules).run(_map(0))
+    assert any(d.code == "composition_reference_unusable" for d in r.diagnostics)
+    empties = [q for q in r.quantification if not q.wt_percent_element]
+    usable = [q for q in r.quantification if q.wt_percent_element]
+    assert empties and usable                                     # some unavailable, some quantified
+    # the unavailable clusters are never a reportable estimate
+    empties_ids = {q.cluster_id for q in empties}
+    assert all(rel.cluster_status != "reportable_estimate"
+               for rel in r.reliability if rel.cluster_id in empties_ids)
+
+
+def test_detection_z_flows_from_rules_through_pipeline(tmp_path):
+    """CompositionRules.detection_z reaches the pipeline extractor (config round-trips; a very high
+    critical level screens more lines out of the matrix)."""
+    pytest.importorskip("sklearn")
+    pytest.importorskip("xraylib")
+    from axiomm.analysis.quant import CompositionRules
+    base = dict(groups=2, components=4, seed=0, reference=_ref(), reference_element="Si",
+                beam_energy_kev=13.55)
+    # z=0 => any positive net is "detected" (nothing excluded as below_detection); z=3 (default)
+    # => weak lines are screened. Both keep the strong Si reference detected.
+    r_lo = Pipeline(**base, composition_rules=CompositionRules(
+        kfactor_mode="matrix_corrected", reference_element="Si", detection_z=0.0)).run(_map(0))
+    r_hi = Pipeline(**base, composition_rules=CompositionRules(
+        kfactor_mode="matrix_corrected", reference_element="Si", detection_z=3.0)).run(_map(0))
+    assert r_lo.config["composition_rules"]["detection_z"] == 0.0
+    assert r_hi.config["composition_rules"]["detection_z"] == 3.0
+
+    def excl(res):
+        return sum(len(q.provenance.params.get("composition_correction", {}).get("excluded_not_detected", []))
+                   for q in res.quantification)
+    assert excl(r_hi) >= excl(r_lo)                               # a stricter level excludes >= lines
+
+
+def test_matrix_prior_round_trips_through_pipeline_and_provenance(tmp_path):
+    """A declared matrix prior (with source) reaches the config and the per-cluster correction
+    record through a public Pipeline run and survives save/load."""
+    pytest.importorskip("sklearn")
+    pytest.importorskip("xraylib")
+    from axiomm.analysis.quant import CompositionRules
+    from axiomm.pipeline import load_result
+    rules = CompositionRules(kfactor_mode="matrix_corrected", reference_element="Si",
+                             matrix_prior={"MgO": 5.0}, matrix_prior_source="declared (test)")
+    r = Pipeline(groups=2, components=4, seed=0, reference=_ref(), reference_element="Si",
+                 beam_energy_kev=13.55, composition_rules=rules).run(_map(0))
+    cr = r.config["composition_rules"]
+    assert cr["matrix_prior"] == {"MgO": 5.0} and cr["matrix_prior_source"] == "declared (test)"
+    rec = r.quantification[0].provenance.params["composition_correction"]
+    assert rec["matrix_prior"]["source"] == "declared (test)"
+    r.save(tmp_path / "out")
+    loaded = load_result(tmp_path / "out")
+    assert loaded.config["composition_rules"]["matrix_prior"] == {"MgO": 5.0}
+    rec2 = loaded.quantification[0].provenance.params["composition_correction"]["matrix_prior"]
+    assert rec2["source"] == "declared (test)"
+    # per-line evidence (grade + net_sigma for DETECTED lines too) persists through save/load
+    le = loaded.quantification[0].provenance.params["composition_correction"]["line_evidence"]
+    assert "Si" in le and le["Si"]["detection"] in (
+        "detected", "below_detection", "measured_zero", "unavailable")
+    assert le["Si"]["net_sigma"] is not None
+
+
+def test_secondary_unavailable_downgrades_reliability_and_flags(monkeypatch):
+    """Item 3: when secondary fluorescence cannot be computed for a cluster, the correction is not
+    applied (no silent unity), a distinct diagnostic is raised, and the cluster is downgraded so it
+    cannot be a reportable corrected estimate."""
+    pytest.importorskip("sklearn")
+    pytest.importorskip("xraylib")
+    pytest.importorskip("fisx")
+    import axiomm.analysis.quant.matrix_correction as mc
+    from axiomm.analysis.quant import CompositionRules
+
+    def _unavailable(mf, exc, rules, k_elems, xl):
+        return ({e.symbol: None for e in k_elems},
+                {e.symbol: "unavailable" for e in k_elems})
+
+    monkeypatch.setattr(mc, "_secondary_enhancement", _unavailable)
+    rules = CompositionRules(kfactor_mode="matrix_corrected", reference_element="Si",
+                             secondary_fluorescence=True)
+    r = Pipeline(groups=2, components=4, seed=0, reference=_ref(), reference_element="Si",
+                 beam_energy_kev=13.55, composition_rules=rules).run(_map(0))
+    assert any(d.code == "secondary_fluorescence_unavailable" for d in r.diagnostics)
+    assert all(rel.cluster_status != "reportable_estimate" for rel in r.reliability)
+    # the record states it was requested but not applied — never a silent unity correction
+    rec = r.quantification[0].provenance.params["composition_correction"]
+    assert rec["secondary_requested"] is True and rec["secondary_applied"] is False
+
+
+def test_non_convergence_blocks_confident_assignment_and_round_trips(tmp_path):
+    """With otherwise-strong evidence, a non-converged correction must NOT yield a reportable
+    corrected estimate or a confident mineral assignment: the cluster is downgraded to
+    exploratory_only, matching abstains, cluster id 0 is preserved, and it survives save/load."""
+    pytest.importorskip("sklearn")
+    pytest.importorskip("xraylib")
+    from axiomm.analysis.quant import CompositionRules
+    from axiomm.pipeline import load_result
+    rules = CompositionRules(kfactor_mode="matrix_corrected", reference_element="Si",
+                             iterations=1, tol=1e-12)                     # force non-convergence
+    r = Pipeline(groups=2, components=4, seed=0, reference=_ref(), reference_element="Si",
+                 beam_energy_kev=13.55, composition_rules=rules).run(_map(0))
+    assert any(d.code == "composition_correction_not_converged" for d in r.diagnostics)
+    # every non-converged cluster is exploratory_only (not reportable) and gets no confident species
+    assert all(rel.cluster_status != "reportable_estimate" for rel in r.reliability)
+    assert all(len(getattr(m, "candidates", ()) or ()) == 0 for m in r.minerals)
+    ids = {int(getattr(m, "cluster_id", -1)) for m in r.minerals}
+    assert 0 in ids                                                       # cluster id 0 preserved
+    r.save(tmp_path / "out")
+    loaded = load_result(tmp_path / "out")
+    assert any(d.code == "composition_correction_not_converged" for d in loaded.diagnostics)
+
+
+def test_matrix_correction_non_convergence_is_flagged():
+    """A too-tight budget (1 iteration, impossible tol) must raise an explicit warning
+    diagnostic rather than silently returning an unconverged composition as reliable."""
+    pytest.importorskip("sklearn")
+    pytest.importorskip("xraylib")
+    from axiomm.analysis.quant import CompositionRules
+    rules = CompositionRules(kfactor_mode="matrix_corrected", reference_element="Si",
+                             iterations=1, tol=1e-12)
+    r = Pipeline(groups=2, components=4, seed=0, reference=_ref(), reference_element="Si",
+                 beam_energy_kev=13.55, composition_rules=rules).run(_map(0))
+    assert any(d.code == "composition_correction_not_converged" and d.severity == "warning"
+               for d in r.diagnostics)
+
+
+def test_corrected_composition_rejected_on_fused_path():
+    """Explicit, not silent: asking for the matrix correction on the multi-energy/fused
+    path (where it is not validated) raises rather than quietly running uncorrected."""
+    pytest.importorskip("sklearn")
+    pytest.importorskip("xraylib")
+    from axiomm.analysis.quant import CompositionRules
+    group = MultiEnergyMapGroup.from_pairs([(2.9, _map(0)), (13.55, _map(1))])
+    rules = CompositionRules(kfactor_mode="matrix_corrected", reference_element="Si")
+    pipe = Pipeline(groups=2, components=4, seed=0, reference=_ref(), reference_element="Si",
+                    composition_rules=rules)
+    with pytest.raises(PayloadValidationError, match="multi-energy/fused"):
+        pipe.run(group)
+
+
+def test_fusion_default_composition_rules_none_runs_uncorrected():
+    """The frozen default (composition_rules=None) runs the fused path unchanged."""
+    pytest.importorskip("sklearn")
+    pytest.importorskip("xraylib")
+    group = MultiEnergyMapGroup.from_pairs([(2.9, _map(0)), (13.55, _map(1))])
+    r = Pipeline(groups=2, components=4, seed=0, reference=_ref(),
+                 reference_element="Si").run(group)
+    assert r.quantification is not None
+    assert not any(d.code == "composition_matrix_corrected" for d in r.diagnostics)
+
+
 def test_fusion_reliability_uses_source_raw_counting_basis():
     """#4: fused reliability grades each element's net-count floor on the RAW source counts,
     not the monitor-normalized fused quant; provenance records the source-raw basis."""

@@ -20,6 +20,7 @@ earlier helper draft used.
 
 from __future__ import annotations
 
+import numpy as np
 import pytest
 
 from axiomm.io.converters import (
@@ -387,11 +388,15 @@ def test_strict_mode_accepts_explicit_energy_offset(synthetic_xrmmap_h5):
     reader = XRMMapH5Reader(
         calibration=XRMMapH5Calibration(
             energy_scale=0.01, energy_offset=0.0, roi_limit_units="channel_index",
+            # Strict refuses the synthetic file's nominal beam size, so supply
+            # an explicit raster pitch for the navigation scale.
+            pixel_size_um=2.0,
         ),
         mode=ConversionMode.STRICT,
     )
     payload = reader.read(synthetic_xrmmap_h5("strict_ok.h5"))
     assert payload.resolved_calibration["energy_offset"].source is CalibrationSource.USER_CONFIG
+    assert payload.resolved_calibration["navigation_scale"].source is CalibrationSource.USER_CONFIG
 
 
 # ---------------------------------------------------------------------------
@@ -417,23 +422,43 @@ def test_navigation_scale_from_beam_size_warns_it_is_nominal():
     )
 
 
-def test_beam_size_currently_outranks_explicit_pixel_size():
-    """KNOWN precedence (SOURCE_METADATA > USER_CONFIG): a file's nominal
-    beam_size currently wins even over an explicit user pixel_size_um. Pinned so
-    the surprising precedence is deliberate, not accidental; the warning still fires."""
+def test_explicit_pixel_size_outranks_nominal_beam_size():
+    """Option A (U02.01): an explicit user pixel_size_um wins over the file's
+    nominal beam_size — explicit user geometry beats a nominal spot size that is
+    not a confirmed raster pitch. No nominal-beam warning fires when the user's
+    value is used."""
     rv, diags = resolve_navigation_scale_calibration(
         {"Experiment.Beam_Size__Nominal": "2 um"},
         beam_size_key="Experiment.Beam_Size__Nominal",
-        user_pixel_size_um=1.5,   # explicit pitch supplied, but...
+        user_pixel_size_um=1.5,   # explicit pitch supplied — this wins
         user_field_width_um=None,
         preset_legacy_field_width_um=500.0,
         xdim=10,
         mode=ConversionMode.LEGACY,
     )
-    assert rv.source is CalibrationSource.SOURCE_METADATA   # beam_size wins
-    assert rv.value == pytest.approx(2.0)                   # not the 1.5 pitch
-    assert any(
+    assert rv.source is CalibrationSource.USER_CONFIG
+    assert rv.value == pytest.approx(1.5)
+    assert not any(
         d.code == "navigation_scale_from_nominal_beam_size" for d in diags
+    )
+
+
+def test_strict_mode_refuses_nominal_beam_size():
+    """Strict mode requires explicit geometry or raster-pitch metadata; a nominal
+    beam size is refused (UNKNOWN) with an explanatory diagnostic."""
+    rv, diags = resolve_navigation_scale_calibration(
+        {"Experiment.Beam_Size__Nominal": "2 um"},
+        beam_size_key="Experiment.Beam_Size__Nominal",
+        user_pixel_size_um=None,
+        user_field_width_um=None,
+        preset_legacy_field_width_um=500.0,
+        xdim=10,
+        mode=ConversionMode.STRICT,
+    )
+    assert rv.source is CalibrationSource.UNKNOWN
+    assert any(
+        d.code == "navigation_scale_nominal_beam_size_refused_in_strict"
+        for d in diags
     )
 
 
@@ -466,3 +491,119 @@ def test_field_height_um_supplied_emits_ignored_warning(synthetic_xrmmap_h5):
         ),
     ).read(synthetic_xrmmap_h5("field_height.h5"))
     assert any(d.code == "field_height_um_ignored" for d in payload.diagnostics)
+
+
+# ---------------------------------------------------------------------------
+# U02.01 Finding 1: native MCA energy calibration (SOURCE_METADATA)
+# ---------------------------------------------------------------------------
+
+
+def test_stored_energy_grid_resolves_as_source_metadata(synthetic_xrmmap_h5):
+    """An affine /xrmmap/mcasum/energy grid is adopted as SOURCE_METADATA and
+    outranks the legacy preset; its slope/offset drive the energy axis."""
+    n = 16
+    grid = -0.25 + 0.0125 * np.arange(n)  # nonzero (negative) intercept
+    p = synthetic_xrmmap_h5("egrid.h5", shape=(4, 3, n), energy_grid=grid)
+    payload = XRMMapH5Reader().read(p)
+    rc = payload.resolved_calibration
+    assert rc["energy_scale"].source is CalibrationSource.SOURCE_METADATA
+    assert rc["energy_offset"].source is CalibrationSource.SOURCE_METADATA
+    assert rc["energy_scale"].value == pytest.approx(0.0125)
+    assert rc["energy_offset"].value == pytest.approx(-0.25)
+    energy_axis = next(a for a in payload.axes if a.index_in_array == 2)
+    assert energy_axis.scale == pytest.approx(0.0125)
+    assert energy_axis.offset == pytest.approx(-0.25)
+
+
+def test_mca_calib_coefficients_resolve_when_no_grid(synthetic_xrmmap_h5):
+    """With no stored grid, the mca_calib slope/offset coefficients are used
+    as SOURCE_METADATA (nonzero-offset case)."""
+    p = synthetic_xrmmap_h5(
+        "coeff.h5", shape=(4, 3, 16), mca_slope=0.02, mca_offset=-0.1,
+    )
+    payload = XRMMapH5Reader().read(p)
+    rc = payload.resolved_calibration
+    assert rc["energy_scale"].source is CalibrationSource.SOURCE_METADATA
+    assert rc["energy_scale"].value == pytest.approx(0.02)
+    assert rc["energy_offset"].source is CalibrationSource.SOURCE_METADATA
+    assert rc["energy_offset"].value == pytest.approx(-0.1)
+
+
+def test_channel_index_roi_uses_metadata_slope_and_offset(synthetic_xrmmap_h5):
+    """channel_index ROI bounds are converted with the SAME slope + offset as
+    the (metadata-resolved) spectral axis."""
+    p = synthetic_xrmmap_h5(
+        "roi_md.h5", shape=(4, 3, 16),
+        mca_slope=0.01, mca_offset=-0.4838,
+        rois=[("Fe Ka", 640, 670)],
+    )
+    payload = XRMMapH5Reader(
+        calibration=XRMMapH5Calibration(roi_limit_units="channel_index"),
+    ).read(p)
+    roi = payload.original_metadata["rois"][0]
+    assert roi["start"] == pytest.approx(640 * 0.01 - 0.4838)
+    assert roi["end"] == pytest.approx(670 * 0.01 - 0.4838)
+
+
+def test_user_energy_scale_overrides_metadata(synthetic_xrmmap_h5):
+    """Explicit user energy_scale still wins over native metadata."""
+    p = synthetic_xrmmap_h5("over.h5", shape=(4, 3, 16), mca_slope=0.02)
+    payload = XRMMapH5Reader(
+        calibration=XRMMapH5Calibration(energy_scale=0.005),
+    ).read(p)
+    rc = payload.resolved_calibration
+    assert rc["energy_scale"].source is CalibrationSource.USER_CONFIG
+    assert rc["energy_scale"].value == pytest.approx(0.005)
+
+
+def test_inherited_values_preserved_source_recorded_as_metadata(synthetic_xrmmap_h5):
+    """The inherited 13-ID-E calibration (slope 0.01, offset 0) read from the
+    stored grid gives numbers identical to the legacy preset, but is recorded
+    as SOURCE_METADATA rather than LEGACY_PRESET."""
+    n = 4096
+    grid = 0.01 * np.arange(n)
+    p = synthetic_xrmmap_h5("inherited.h5", shape=(4, 3, n), energy_grid=grid)
+    payload = XRMMapH5Reader().read(p)
+    rc = payload.resolved_calibration
+    assert rc["energy_scale"].value == pytest.approx(40.96 / 4096)
+    assert rc["energy_offset"].value == pytest.approx(0.0)
+    assert rc["energy_scale"].source is CalibrationSource.SOURCE_METADATA
+
+
+def test_conflicting_grid_and_coefficients_warn_grid_wins(synthetic_xrmmap_h5):
+    """A stored grid that disagrees with the mca_calib coefficients fires a
+    conflict warning; the grid (travelling with the summed counts) wins."""
+    n = 16
+    grid = 0.01 * np.arange(n)
+    p = synthetic_xrmmap_h5(
+        "conflict.h5", shape=(4, 3, n),
+        energy_grid=grid, mca_slope=0.02, mca_offset=0.0,
+    )
+    payload = XRMMapH5Reader().read(p)
+    codes = {d.code for d in payload.diagnostics}
+    assert "energy_calibration_conflict" in codes
+    assert payload.resolved_calibration["energy_scale"].value == pytest.approx(0.01)
+
+
+def test_nonaffine_grid_is_rejected_and_falls_back_to_preset(synthetic_xrmmap_h5):
+    """A non-uniformly-spaced energy grid cannot be represented by a linear axis;
+    it is reported unusable and the ladder falls back to the legacy preset."""
+    n = 16
+    grid = np.cumsum(np.linspace(0.01, 0.03, n))  # increasing but non-affine
+    p = synthetic_xrmmap_h5("nonaffine.h5", shape=(4, 3, n), energy_grid=grid)
+    payload = XRMMapH5Reader().read(p)
+    codes = {d.code for d in payload.diagnostics}
+    assert "energy_grid_nonaffine" in codes
+    assert payload.resolved_calibration["energy_scale"].source is CalibrationSource.LEGACY_PRESET
+
+
+def test_per_detector_slope_is_unsupported_not_guessed(synthetic_xrmmap_h5):
+    """A per-detector (length>1) mca_calib slope is reported unsupported rather
+    than guessed; the ladder falls back to the preset."""
+    p = synthetic_xrmmap_h5(
+        "perdet.h5", shape=(4, 3, 16), mca_slope=np.array([0.01, 0.0102, 0.0099, 0.0101]),
+    )
+    payload = XRMMapH5Reader().read(p)
+    codes = {d.code for d in payload.diagnostics}
+    assert "mca_calib_unsupported" in codes
+    assert payload.resolved_calibration["energy_scale"].source is CalibrationSource.LEGACY_PRESET

@@ -152,24 +152,27 @@ def test_roi_units_channel_index_uses_energy_scale_for_scale(
 def test_user_pixel_size_takes_priority_over_environ_beam_size(
     synthetic_xrmmap_h5,
 ):
-    """USER_CONFIG via pixel_size_um wins over the environ beam_size
-    that SOURCE_METADATA would otherwise pick up — explicit user
-    intent beats implicit metadata."""
-    # Wait — actually per the ladder, SOURCE_METADATA wins outright
-    # for the environ beam_size (audit's most-authoritative rank).
-    # This test verifies the *no-environ* case where the user can
-    # supply pixel_size_um directly.
+    """Option A (U02.01): an explicit pixel_size_um wins over the environ
+    beam_size that SOURCE_METADATA would otherwise pick up — explicit user
+    geometry beats a nominal spot size. The file here DOES carry a beam size
+    (the default environ), so this exercises the real both-present case."""
     p = synthetic_xrmmap_h5(
-        "no_beam.h5", environ={"Other.Key": "v"}, shape=(10, 5, 16),
+        "beam_and_pixel.h5",
+        environ={"Experiment.Beam_Size__Nominal": "2 um"},
+        shape=(10, 5, 16),
     )
     reader = XRMMapH5Reader(
         calibration=XRMMapH5Calibration(pixel_size_um=3.0),
     )
     payload = reader.read(p)
     nav_x = next(a for a in payload.axes if a.index_in_array == 0)
-    assert nav_x.scale == pytest.approx(3.0)
+    assert nav_x.scale == pytest.approx(3.0)  # the user's pitch, not 2 µm
     rc = payload.resolved_calibration
     assert rc["navigation_scale"].source is CalibrationSource.USER_CONFIG
+    assert not any(
+        d.code == "navigation_scale_from_nominal_beam_size"
+        for d in payload.diagnostics
+    )
 
 
 def test_user_field_width_um_derives_scale_via_xdim(synthetic_xrmmap_h5):
@@ -231,9 +234,9 @@ def test_generic_reader_strict_mode_passes_with_full_calibration(
         calibration=HDF5MapCalibration(
             energy_scale=0.01,
             roi_limit_units="channel_index",
-            # navigation_scale resolves via environ in this fixture
-            # (Experiment.Beam_Size__Nominal=1um), so no pixel/field
-            # needed here.
+            # Strict refuses the fixture's nominal beam size (not a raster
+            # pitch), so an explicit pixel_size_um is required (Option A).
+            pixel_size_um=1.0,
         ),
         mode=ConversionMode.STRICT,
     )
@@ -241,4 +244,4 @@ def test_generic_reader_strict_mode_passes_with_full_calibration(
     rc = payload.resolved_calibration
     assert rc["energy_scale"].source is CalibrationSource.USER_CONFIG
     assert rc["roi_limit_units"].source is CalibrationSource.USER_CONFIG
-    assert rc["navigation_scale"].source is CalibrationSource.SOURCE_METADATA
+    assert rc["navigation_scale"].source is CalibrationSource.USER_CONFIG

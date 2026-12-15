@@ -9,6 +9,72 @@ This page shows, for every tool available today, the exact import, a
 minimal runnable example, and its real output. Every snippet below was run
 as shown.
 
+## The public API at a glance
+
+Everything is one import from the top level. `axiomm.Pipeline` is the front
+door; the same stages are standalone, composable tools; and **every
+quantitative result carries an explicit, inspectable uncertainty and detection
+read-out**, computed on the correct counting basis.
+
+```python
+from axiomm import (
+    Pipeline,                               # one-call front door (recommended start)
+    convert_file, AxiommSignalPayload,      # instrument file -> analysis-ready signal
+    decompose, cluster, measure_peaks,      # the analysis stages, composable by hand
+    compute_k_factors, quantify,            # theoretical k-factors + Cliff-Lorimer
+    assess_reliability, match_minerals,     # reliability gate + exploratory matching
+    render_report,                          # self-contained, shareable HTML report
+)
+```
+
+**Uncertainty and detection are first-class.** On the matrix-corrected path the
+**local-fit extractor** (`LocalFitMeasurer`) populates these on every
+`PeakMeasurement`, each on its correct basis:
+
+- **`net`** (reported line intensity) and **`net_sigma`** — its **estimated
+  counting standard uncertainty** on the *reported* basis: a lower bound from
+  counting statistics only (excludes line-shape, background, calibration) and
+  conditional on the correction factors actually applied to the net.
+- **`net_sigma_expanded`** / **`uncertainty_regime`** — `net_sigma_expanded` is a
+  **residual-scaled fit diagnostic** (the counting σ rescaled by the window's
+  reduced χ²); `uncertainty_regime` names whether window misfit, not counting,
+  dominates.
+- **`detection`** and **`detection_significance`** — whether the line is
+  detected, graded on the **raw summed photons** over a cluster's valid pixels,
+  so aggregating *M* pixels contributes its full √*M* of evidence (never the
+  per-pixel mean); `detection_significance` is the summed-photon net/σ, kept
+  distinct from `net_sigma`.
+
+A field reads as **unavailable** (`None`) when its input is missing: `net_sigma`
+without a per-channel variance, `detection_significance` without a summed-photon
+basis, and the whole family on the default net-window / uncorrected path (left
+byte-for-byte unchanged). The **net-intensity (area) estimator is unchanged** by
+this repair; but because detection is now graded on the summed photons, a line
+previously withheld can be **admitted into the matrix reconstruction** and so
+change the inferred composition.
+
+For cluster-aggregated work the summed photons and the corrected-mean counting
+variance are exposed directly, so the extractor reports `net_sigma` on the right
+basis:
+
+```python
+from axiomm.analysis.clustering import compute_cluster_counting_basis
+from axiomm.analysis.peaks import measure_peaks, LocalFitMeasurer
+
+basis = compute_cluster_counting_basis(clustering, raw_payload)   # photon_sums + counting_variance per cluster
+peaks = measure_peaks(means, energy_axis,                         # third positional arg is `reference`
+                      lines=lines,                                # line map passed by keyword
+                      measurer=LocalFitMeasurer(),
+                      channel_variance=basis.counting_variance)    # net_sigma on the reported basis
+```
+
+A verified, end-to-end runnable walk-through is in
+[`docs/examples/cluster_counting_basis.py`](../examples/cluster_counting_basis.py):
+sum vs corrected-mean consistency after unit conversion, the √*M* detection gain,
+sensitivity/specificity on a weak and an absent line, and a map-input →
+saved-output trace. The individual tools below — including the full uncertainty
+and detection read-out — are documented with runnable examples further down.
+
 ## Start here — the pipeline
 
 Most of the time you do not need to wire the tools together yourself.

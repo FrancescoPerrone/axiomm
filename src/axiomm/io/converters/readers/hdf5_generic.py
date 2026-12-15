@@ -49,6 +49,7 @@ from axiomm.io.converters.presets import RoiLimitUnits
 from axiomm.io.converters.readers.hdf5_helpers import (
     compute_roi_scale_from_units,
     raise_if_strict_unresolved,
+    read_energy_calibration_metadata,
     read_environ_table,
     read_roi_table,
     resolve_energy_scale,
@@ -273,12 +274,28 @@ class GenericHDF5MapReader:
                     f"metadata.environ ({len(environ)} keys from HDF5)"
                 )
 
+            # Native MCA energy calibration (SOURCE_METADATA), when the schema
+            # names its paths. The generic reader has no preset, so metadata is
+            # the only non-user energy source it has.
+            (
+                e_scale_md, e_scale_md_note, _e_off_md, _e_off_note, energy_md_diag,
+            ) = read_energy_calibration_metadata(
+                f,
+                n_channels=n_channels,
+                energy_grid_path=self.schema.mca_energy_path,
+                slope_path=self.schema.mca_calib_slope_path,
+                offset_path=self.schema.mca_calib_offset_path,
+            )
+            diagnostics.extend(energy_md_diag)
+
         # Resolve calibration first so the ROI multiplier can come from
         # the resolved units + energy_scale (Phase 4, Chunk 18 unification).
         energy_scale_rv = resolve_energy_scale(
             user_value=self.calibration.energy_scale,
             preset_value=None,
             mode=self.mode,
+            metadata_value=e_scale_md,
+            metadata_note=e_scale_md_note,
         )
         roi_units_rv = resolve_roi_limit_interpretation(
             user_units=self.calibration.roi_limit_units,

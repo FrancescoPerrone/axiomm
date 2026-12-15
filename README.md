@@ -6,10 +6,11 @@
 </p>
 
 <p align="left">
-  <a href="https://github.com/FrancescoPerrone/axiomm/actions/workflows/ci.yml"><img src="https://github.com/FrancescoPerrone/axiomm/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/FrancescoPerrone/axiomm/actions/workflows/ci.yml"><img src="https://github.com/FrancescoPerrone/axiomm/actions/workflows/ci.yml/badge.svg?branch=v1-composition-rules" alt="CI (v1-composition-rules)"></a>
   <img src="https://img.shields.io/badge/python-3.10%2B-blue" alt="Python 3.10+">
   <img src="https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-informational" alt="License: PolyForm Noncommercial 1.0.0">
   <img src="https://img.shields.io/badge/status-pre--alpha-orange" alt="Status: pre-alpha">
+  <img src="https://img.shields.io/badge/uncertainty-counting--basis-6f42c1" alt="Counting-basis uncertainty">
   <img src="https://img.shields.io/badge/lint-ruff-261230" alt="Linted with ruff">
 </p>
 
@@ -51,6 +52,67 @@ work.
 > ([design](docs/specs/stage_two_multi_energy_fusion_design.md)); single-energy
 > analysis stays the default. Validated maps require matrix correction,
 > multi-energy fusion, and standards.
+
+## Public API at a glance
+
+Everything you need is one import from the top level. `axiomm.Pipeline` is the
+front door; the same stages are available as standalone, composable tools; and
+**every quantitative result carries an explicit, inspectable uncertainty and
+detection read-out** — computed on the correct counting basis, not bolted on.
+
+```python
+from axiomm import (
+    Pipeline,                               # one-call front door (recommended start)
+    convert_file, AxiommSignalPayload,      # instrument file -> analysis-ready signal
+    decompose, cluster, measure_peaks,      # the analysis stages, composable by hand
+    compute_k_factors, quantify,            # theoretical k-factors + Cliff-Lorimer
+    assess_reliability, match_minerals,     # reliability gate + exploratory matching
+    render_report,                          # self-contained, shareable HTML report
+)
+```
+
+**Uncertainty and detection are first-class.** On the matrix-corrected path the
+**local-fit extractor** (`LocalFitMeasurer`) populates these fields on every
+`PeakMeasurement`, each on its correct basis:
+
+- **`net`** — the reported line intensity — and **`net_sigma`**, its **estimated
+  counting standard uncertainty** on the *reported* basis: a lower bound from counting
+  statistics only (it excludes line-shape, background, and calibration) and conditional
+  on the correction factors actually applied to the net.
+- **`net_sigma_expanded`** and **`uncertainty_regime`** — `net_sigma_expanded` is a
+  **residual-scaled fit diagnostic** (the counting σ rescaled by the window's reduced
+  χ²); `uncertainty_regime` names whether window misfit, not counting, dominates.
+- **`detection`** and **`detection_significance`** — whether the line is detected,
+  graded on the **raw summed photons** over a cluster's valid pixels, so aggregating
+  *M* pixels contributes its full √*M* of evidence (never the per-pixel mean).
+  `detection_significance` is the summed-photon net/σ, kept distinct from `net_sigma`.
+
+A field reads as **unavailable** (`None`) when its input is missing: `net_sigma` when no
+per-channel variance is supplied, `detection_significance` when no summed-photon basis is
+passed, and the whole family is `None` on the default net-window / uncorrected path, which
+is left byte-for-byte unchanged. The **net-intensity (area) estimator is unchanged** by
+this repair; but because detection is now graded on the summed photons, a line previously
+withheld can be **admitted into the matrix reconstruction**, which can change the inferred
+composition.
+
+For cluster-aggregated work the summed-photon counts and the corrected-mean counting
+variance are exposed directly, so the extractor reports `net_sigma` on the right basis:
+
+```python
+from axiomm.analysis.clustering import compute_cluster_counting_basis
+from axiomm.analysis.peaks import measure_peaks, LocalFitMeasurer
+
+basis = compute_cluster_counting_basis(clustering, raw_payload)   # photon_sums + counting_variance per cluster
+peaks = measure_peaks(means, energy_axis,                         # third positional arg is `reference`
+                      lines=lines,                                # line map passed by keyword
+                      measurer=LocalFitMeasurer(),
+                      channel_variance=basis.counting_variance)    # net_sigma on the reported basis
+```
+
+A verified, end-to-end runnable walk-through is in
+[`docs/examples/cluster_counting_basis.py`](docs/examples/cluster_counting_basis.py)
+(sum vs corrected-mean consistency, √*M* detection gain, sensitivity/specificity, and
+a map-input → saved-output trace).
 
 ## Scientific scope
 
@@ -127,6 +189,112 @@ Swap the policy (or its thresholds) without re-running the chemistry:
 Pipeline(naming_policy="conservative").run("map.bcf")   # species only, else unresolved
 Pipeline(naming_policy="permissive").run("map.bcf")     # always name the best candidate
 ```
+
+#### Experimental: matrix/detector-corrected composition (opt-in)
+
+By default, composition uses **theoretical, production-only** k-factors: they
+model fluorescence *production* but not detector efficiency or matrix
+self-absorption, so low-energy lines in an absorbing matrix are systematically
+over-weighted. An **opt-in, experimental** mode corrects the effective
+sensitivity with a detector-efficiency term and an iterated matrix-absorption
+term, exposed as `composition_rules`:
+
+```python
+from axiomm import Pipeline
+from axiomm.analysis.quant import CompositionRules
+
+rules = CompositionRules(
+    kfactor_mode="matrix_corrected",   # default is "theoretical_uncorrected" (unchanged)
+    reference_element="Si",
+    peak_extraction="local_fit",       # "local_fit" (default) | "net_window" (legacy)
+    detector_window_element="Be", detector_window_um=8.0,   # declared, not read from metadata
+    detector_air_mm=10.0, incidence_deg=45.0, takeoff_deg=45.0,
+    resolution_noise_kev=0.05, resolution_fano=0.114,       # detector sigma(E) model
+)
+result = Pipeline(beam_energy="13.55 keV", composition_rules=rules).run("map.h5")
+```
+
+**Tracking where each setting came from.** Because these settings are not in the
+XRM-map metadata, you can record the origin of each — acquisition metadata, an
+explicit user value, or a fallback assumption — with `CompositionRules.resolve`.
+Precedence is **user → metadata → assumption**. It covers the geometry, the
+detector-resolution model, and the extraction mode alike:
+
+```python
+rules = CompositionRules.resolve(
+    kfactor_mode="matrix_corrected", reference_element="Si",
+    metadata={"takeoff_deg": 47.0, "resolution_fano": 0.12},  # recovered beamline records
+    user={"detector_air_mm": 4.0, "peak_extraction": "local_fit"},  # explicit choices
+)
+rules.source_map["takeoff_deg"]          # -> "metadata"
+rules.source_map["detector_air_mm"]      # -> "user"
+rules.source_map["incidence_deg"]        # -> "assumption" (untouched default)
+```
+
+The effective value, **its unit, and its source** for every tracked setting are
+recorded in `result.config["composition_geometry_provenance"]` (e.g.
+`{"takeoff_deg": {"value": 47.0, "unit": "deg", "source": "metadata"}}`) and survive
+`save()` / `load_result()` and the HTML report.
+
+**Standalone (single spectrum, no map).** The same correction runs on one spectrum
+through the public quant functions — no pipeline required:
+
+```python
+from axiomm.analysis.quant import quantify_matrix_corrected, CompositionRules
+from axiomm.analysis.peaks import LocalFitMeasurer
+from axiomm.analysis.reference import get_reference
+
+ref = get_reference("minerals_default_v2")
+cations = [c for c in ref.cations_in_range(0.0, 40.0) if c != "O"]
+lines = {e.symbol: e.line_energy_kev for e in ref.element_refs(cations)}
+peaks = LocalFitMeasurer().measure(spectrum, energy_axis, lines)      # local-fit extraction
+q, kfac, info = quantify_matrix_corrected(
+    peaks, ref.element_refs(cations) + [oxygen_ref], excitation_kev=13.55,
+    reference="Ca", rules=CompositionRules(kfactor_mode="matrix_corrected"))
+q.wt_percent_element            # corrected element wt%; info["converged"] flags convergence
+```
+
+A verified, end-to-end runnable version of these snippets is in
+[`docs/examples/composition_rules_example.py`](docs/examples/composition_rules_example.py).
+
+**Scope and current limitations — read before using.**
+
+- **Semi-quantitative, not standards-validated.** On a USGS reference glass it
+  sharply reduces cation-ratio error versus the uncorrected mode, but **no
+  accuracy claim is made**: a sensitivity study shows the result is **not robust**
+  to the assumed geometry/air path (e.g. an Fe/Si signed error swinging from
+  roughly −85 % to +142 % across a 0–30 mm air path). Treat it as an exploratory
+  estimate pending independent, standards-based validation.
+- **The instrument parameters above are declared assumptions, not read from the
+  file.** The correction is only as good as they are; supply your beamline's real
+  geometry, window and air path.
+- **Secondary (inter-element) fluorescence** — opt-in, `secondary_fluorescence=True`.
+  A higher-energy line above a lower element's absorption edge enhances it (e.g. Fe Kα
+  enhances Ca and Ti); neither the production k-factor nor the primary-absorption term
+  models this, so both over-estimate the enhanced elements. When enabled, the per-line
+  enhancement is computed by the **fisx** fundamental-parameters engine (PyMca's engine;
+  credited in the result provenance) for the current matrix/geometry/excitation and folded
+  into the effective k-factors. On GSD-1G it moves the mean cation-ratio error from ~9.2 %
+  to ~7.4 %, matching a PyMca FP run with secondary fluorescence enabled. Requires the
+  `secondary` extra (`pip install "axiomm[secondary]"`); off by default.
+- **Extraction.** The corrected path uses a constrained **local-fit** extractor by
+  default (`peak_extraction="local_fit"`): a fixed-centre, fixed-σ(E) Gaussian on a
+  local linear background. A fixed integration window captures an energy-dependent
+  *fraction* of each line (detector resolution grows with energy), biasing cation
+  ratios of lines at different energies; the local fit removes that. `σ(E)` comes from
+  a detector-resolution model (`resolution_noise_kev`, `resolution_fano`); set
+  `peak_extraction="net_window"` for the legacy flanking-window net. The default
+  (uncorrected) pipeline is unaffected.
+- **Low-energy guard.** Lines below `min_corrected_line_kev` (default 1.0 keV) are
+  excluded from the correction rather than over-amplified; the chosen reference
+  element must survive the guard or the call raises.
+- **Single-energy only.** On the multi-energy/**fused** path this mode raises
+  rather than silently running uncorrected — run a single-energy map, or omit
+  `composition_rules`.
+- **The default path is unchanged.** With `composition_rules=None` (the default)
+  the composition is byte-identical to the frozen release; the correction never
+  engages unless you opt in. The effective rules are recorded in the result's
+  config/provenance and survive `save()`/`load_result()`.
 
 The individual tools are one import away too, and building the input takes
 one line:
@@ -322,6 +490,12 @@ If you intend to develop or run the test suite:
 ```bash
 pytest
 ```
+
+At the promoted development baseline (commit `ab42b60`) the suite ran **1,147 passed,
+2 skipped, 4 deselected** locally; CI then runs `ruff check` plus the pytest matrix on
+Python 3.10 / 3.11 / 3.12, a dependency-rich xraylib/fisx job, and a Sphinx docs build
+(the CI badge above reflects the live result on `v1-composition-rules`, where ongoing
+development continues).
 
 ## Documentation
 

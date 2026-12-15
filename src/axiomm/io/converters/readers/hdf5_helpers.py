@@ -245,6 +245,146 @@ def read_roi_table(
     ], diagnostics
 
 
+def read_energy_calibration_metadata(
+    h5_file: Any,
+    *,
+    n_channels: int,
+    energy_grid_path: str | None,
+    slope_path: str | None,
+    offset_path: str | None,
+) -> tuple[float | None, str | None, float | None, str | None, list[Diagnostic]]:
+    """Read the file's native MCA energy calibration.
+
+    Returns ``(scale, scale_note, offset, offset_note, diagnostics)`` where
+    ``scale`` / ``offset`` are keV values (or ``None`` when no usable metadata
+    is present). Precedence:
+
+    1. **The affine energy grid** at ``energy_grid_path`` stored alongside the
+       summed counts. Adopted only when it is a finite, strictly-increasing,
+       uniformly-spaced axis of length ``n_channels``; then
+       ``scale = mean(diff)`` and ``offset = energy[0]``. A present-but-unusable
+       grid (wrong length, non-finite, non-monotonic, or non-affine) is reported
+       and skipped.
+    2. **The MCA linear coefficients** ``slope``/``offset`` (``E = slope*i +
+       offset``), used when no usable grid is present. A per-detector
+       (length > 1) coefficient is reported as unsupported rather than guessed.
+
+    When both the grid and the coefficients are present they are cross-checked;
+    a disagreement beyond 1e-3 keV is surfaced as ``energy_calibration_conflict``
+    and the stored grid (which travels with the summed spectrum) wins.
+    """
+    diagnostics: list[Diagnostic] = []
+    grid_scale: float | None = None
+    grid_offset: float | None = None
+
+    def _read_coeff(path: str | None, label: str) -> float | None:
+        """Return a finite scalar coefficient, or None; warns on multi-valued."""
+        if not path or path not in h5_file:
+            return None
+        try:
+            arr = np.asarray(h5_file[path][...], dtype=float).reshape(-1)
+        except (OSError, TypeError, ValueError) as exc:
+            diagnostics.append(Diagnostic(
+                "warning", "mca_calib_unreadable",
+                f"Could not read MCA {label} at {path!r}: {exc}."))
+            return None
+        if arr.size == 0:
+            return None
+        if arr.size > 1:
+            diagnostics.append(Diagnostic(
+                "warning", "mca_calib_unsupported",
+                f"MCA {label} at {path!r} has {arr.size} values (per-detector); "
+                f"cannot pick the summed-spectrum calibration. Supply it explicitly. "
+                f"Ignoring these coefficients."))
+            return None
+        return float(arr[0])
+
+    # --- 1. stored affine energy grid ------------------------------------
+    if energy_grid_path and energy_grid_path in h5_file:
+        try:
+            energy = np.asarray(
+                h5_file[energy_grid_path][...], dtype=float
+            ).reshape(-1)
+        except (OSError, TypeError, ValueError) as exc:
+            energy = None
+            diagnostics.append(Diagnostic(
+                "warning", "energy_grid_unreadable",
+                f"Could not read stored energy grid at {energy_grid_path!r}: {exc}."))
+        if energy is not None:
+            if energy.size != n_channels:
+                diagnostics.append(Diagnostic(
+                    "warning", "energy_grid_unusable",
+                    f"stored energy grid at {energy_grid_path!r} has {energy.size} "
+                    f"points != {n_channels} channels; ignoring it."))
+            elif not np.all(np.isfinite(energy)):
+                diagnostics.append(Diagnostic(
+                    "warning", "energy_grid_unusable",
+                    f"stored energy grid at {energy_grid_path!r} contains non-finite "
+                    f"values; ignoring it."))
+            else:
+                diffs = np.diff(energy)
+                slope = float(np.mean(diffs)) if diffs.size else float("nan")
+                if diffs.size == 0 or not np.all(diffs > 0):
+                    diagnostics.append(Diagnostic(
+                        "warning", "energy_grid_unusable",
+                        f"stored energy grid at {energy_grid_path!r} is not strictly "
+                        f"increasing; ignoring it."))
+                elif np.max(np.abs(diffs - slope)) > 1e-4 * max(abs(slope), 1e-12):
+                    diagnostics.append(Diagnostic(
+                        "warning", "energy_grid_nonaffine",
+                        f"stored energy grid at {energy_grid_path!r} is non-uniformly "
+                        f"spaced (non-affine); AXIOMM's linear axis cannot represent it. "
+                        f"Falling back to MCA coefficients / preset."))
+                else:
+                    grid_scale, grid_offset = slope, float(energy[0])
+
+    # --- 2. MCA linear coefficients --------------------------------------
+    coeff_scale = _read_coeff(slope_path, "slope")
+    coeff_offset = _read_coeff(offset_path, "offset") if coeff_scale is not None else None
+    if coeff_scale is not None and not (np.isfinite(coeff_scale) and coeff_scale > 0):
+        diagnostics.append(Diagnostic(
+            "warning", "mca_calib_unusable",
+            f"MCA slope at {slope_path!r} = {coeff_scale!r} is not finite and "
+            f"positive; ignoring it."))
+        coeff_scale = None
+        coeff_offset = None
+    if coeff_offset is not None and not np.isfinite(coeff_offset):
+        diagnostics.append(Diagnostic(
+            "warning", "mca_calib_unusable",
+            f"MCA offset at {offset_path!r} = {coeff_offset!r} is not finite; "
+            f"ignoring the offset."))
+        coeff_offset = None
+
+    # --- 3. decide -------------------------------------------------------
+    if grid_scale is not None:
+        if coeff_scale is not None:
+            idx = np.arange(n_channels)
+            grid = grid_offset + grid_scale * idx
+            expected = (coeff_offset or 0.0) + coeff_scale * idx
+            if float(np.max(np.abs(grid - expected))) > 1e-3:
+                diagnostics.append(Diagnostic(
+                    "warning", "energy_calibration_conflict",
+                    f"stored energy grid at {energy_grid_path!r} "
+                    f"(slope={grid_scale:.6g}, offset={grid_offset:.6g}) disagrees with "
+                    f"MCA coefficients (slope={coeff_scale:.6g}, "
+                    f"offset={(coeff_offset or 0.0):.6g}); using the stored grid, which "
+                    f"travels with the summed counts."))
+        note = f"affine energy grid at {energy_grid_path!r}"
+        return grid_scale, note, grid_offset, note, diagnostics
+
+    if coeff_scale is not None:
+        scale_note = f"MCA calibration slope at {slope_path!r}"
+        if energy_grid_path:
+            scale_note += " (not cross-checked against a stored energy grid)"
+        offset_note = (
+            f"MCA calibration offset at {offset_path!r}"
+            if coeff_offset is not None else None
+        )
+        return coeff_scale, scale_note, coeff_offset, offset_note, diagnostics
+
+    return None, None, None, None, diagnostics
+
+
 def resolve_navigation_scale(
     environ: dict[str, str],
     *,
@@ -338,15 +478,24 @@ def resolve_energy_scale(
     preset_value: float | None,
     *,
     mode: ConversionMode,
+    metadata_value: float | None = None,
+    metadata_note: str | None = None,
 ) -> ResolvedValue:
     """Resolve the per-channel energy width for the spectral axis.
 
-    The resolution ladder (Chunk 17) walks
-    ``USER_CONFIG`` → ``LEGACY_PRESET`` → ``UNKNOWN``:
+    The resolution ladder walks
+    ``USER_CONFIG`` → ``SOURCE_METADATA`` → ``LEGACY_PRESET`` → ``UNKNOWN``:
 
     * If ``user_value`` is not ``None``: the user supplied a value
       explicitly; returned with :attr:`CalibrationSource.USER_CONFIG`
       and always wins.
+    * Otherwise, if ``metadata_value`` is not ``None``: read from the
+      source file's native MCA calibration (an affine
+      ``/xrmmap/mcasum/energy`` grid, or ``/xrmmap/config/mca_calib/*``
+      coefficients); returned with
+      :attr:`CalibrationSource.SOURCE_METADATA`. Permitted even in
+      :class:`ConversionMode.STRICT` (strict allows ``USER_CONFIG`` or
+      ``SOURCE_METADATA``).
     * Otherwise, in :class:`ConversionMode.STRICT`: returned with
       :attr:`CalibrationSource.UNKNOWN`. The reader raises
       :class:`~axiomm.io.converters.errors.CalibrationUnresolvedError`
@@ -355,11 +504,6 @@ def resolve_energy_scale(
       :attr:`CalibrationSource.LEGACY_PRESET`.
     * Otherwise: returned with :attr:`CalibrationSource.UNKNOWN`
       and ``value=None``; the reader handles the unresolved case.
-
-    Source-metadata extraction from ``/xrmmap/config/mca_calib/*``
-    (audit-confirmed) is the responsibility of Chunk 18 — when
-    available it will outrank the preset but still lose to
-    ``USER_CONFIG``.
     """
     if user_value is not None:
         return ResolvedValue(
@@ -370,20 +514,30 @@ def resolve_energy_scale(
                 f"(mode={mode.value})"
             ),
         )
+    if metadata_value is not None:
+        return ResolvedValue(
+            value=float(metadata_value),
+            source=CalibrationSource.SOURCE_METADATA,
+            note=(
+                f"{metadata_note or 'read from source-file MCA calibration'} "
+                f"(mode={mode.value})"
+            ),
+        )
     if mode is ConversionMode.STRICT:
         return ResolvedValue(
             value=None,
             source=CalibrationSource.UNKNOWN,
             note=(
-                "strict mode: energy_scale must be supplied "
-                "explicitly via XRMMapH5Calibration(energy_scale=...)."
+                "strict mode: energy_scale must be supplied explicitly via "
+                "XRMMapH5Calibration(energy_scale=...) or be present in the "
+                "file's native MCA calibration metadata."
             ),
         )
     if preset_value is None:
         return ResolvedValue(
             value=None,
             source=CalibrationSource.UNKNOWN,
-            note=f"no user value, no preset (mode={mode.value})",
+            note=f"no user value, no metadata, no preset (mode={mode.value})",
         )
     return ResolvedValue(
         value=float(preset_value),
@@ -397,16 +551,21 @@ def resolve_energy_offset(
     preset_value: float | None,
     *,
     mode: ConversionMode,
+    metadata_value: float | None = None,
+    metadata_note: str | None = None,
 ) -> ResolvedValue:
     """Resolve the energy-axis offset (keV at channel 0).
 
-    Ladder, mirroring :func:`resolve_energy_scale`: ``USER_CONFIG`` → (in
-    ``STRICT``, ``UNKNOWN``) → ``LEGACY_PRESET`` → an assumed ``0.0``.
+    Ladder, mirroring :func:`resolve_energy_scale`: ``USER_CONFIG`` →
+    ``SOURCE_METADATA`` → (in ``STRICT``, ``UNKNOWN``) → ``LEGACY_PRESET`` →
+    an assumed ``0.0``.
 
     * Explicit ``user_value`` (including ``0.0``) always wins, as ``USER_CONFIG``.
-    * In :class:`ConversionMode.STRICT` an omitted offset is returned ``UNKNOWN``
-      — the reader then raises, exactly as for an omitted scale, so strict callers
-      never silently inherit a preset or assumed intercept.
+    * A ``metadata_value`` read from the file's native MCA calibration is next,
+      as ``SOURCE_METADATA`` (allowed in ``STRICT``).
+    * In :class:`ConversionMode.STRICT` an otherwise-omitted offset is returned
+      ``UNKNOWN`` — the reader then raises, exactly as for an omitted scale, so
+      strict callers never silently inherit a preset or assumed intercept.
     * Otherwise the preset value applies (``LEGACY_PRESET``), or — with no preset —
       ``0.0`` is **assumed** (``INFERRED``). A zero intercept is the usual case but
       is not guaranteed; its suitability must be confirmed for the dataset.
@@ -416,6 +575,15 @@ def resolve_energy_offset(
             value=float(user_value),
             source=CalibrationSource.USER_CONFIG,
             note=f"user-supplied via calibration field (mode={mode.value})",
+        )
+    if metadata_value is not None:
+        return ResolvedValue(
+            value=float(metadata_value),
+            source=CalibrationSource.SOURCE_METADATA,
+            note=(
+                f"{metadata_note or 'read from source-file MCA calibration'} "
+                f"(mode={mode.value})"
+            ),
         )
     if mode is ConversionMode.STRICT:
         return ResolvedValue(
@@ -540,61 +708,66 @@ def resolve_navigation_scale_calibration(
 ) -> tuple[ResolvedValue, list[Diagnostic]]:
     """Resolve the navigation pixel scale with the full ladder.
 
-    Phase 4, Chunk 18: the ladder now consumes the explicit-geometry
-    fields introduced on :class:`XRMMapH5Calibration` /
-    :class:`HDF5MapCalibration`. Resolution order:
+    Resolution order (Option A — explicit user geometry outranks the
+    file's *nominal* beam size, which is not a confirmed raster pitch):
 
-    1. **Environ table** ``beam_size_key`` →
-       :attr:`CalibrationSource.SOURCE_METADATA`. The file's own
-       beam-size metadata wins.
-    2. ``user_pixel_size_um`` (non-``None``) →
-       :attr:`CalibrationSource.USER_CONFIG`. Direct scale, no
-       division.
-    3. ``user_field_width_um`` (non-``None``) →
+    1. ``user_pixel_size_um`` (non-``None``) →
+       :attr:`CalibrationSource.USER_CONFIG`. Direct scale, no division.
+    2. ``user_field_width_um`` (non-``None``) →
        :attr:`CalibrationSource.USER_CONFIG`. Scale =
        ``user_field_width_um / xdim``.
-    4. ``preset_legacy_field_width_um`` (non-``None``, only in
-       non-strict modes) → :attr:`CalibrationSource.LEGACY_PRESET`.
-       Scale = ``preset_legacy_field_width_um / xdim``. The
-       2026-06-12 audit confirmed this is scan-field extent, not
-       beam size — hence the explicit ``legacy_field_width_um``
-       naming (renamed from ``fallback_field_width_um``).
-    5. Otherwise → :attr:`CalibrationSource.UNKNOWN` with scale
-       ``1.0``; the reader raises in strict mode.
+    3. **Environ table** ``beam_size_key`` →
+       :attr:`CalibrationSource.SOURCE_METADATA`, **warned** as a
+       nominal spot size. Allowed only in non-strict modes:
+       :class:`ConversionMode.STRICT` refuses it (it does not record the
+       raster pitch) and falls through to ``UNKNOWN`` → raise.
+    4. ``preset_legacy_field_width_um`` (non-``None``, non-strict only)
+       → :attr:`CalibrationSource.LEGACY_PRESET`. Scale =
+       ``preset_legacy_field_width_um / xdim``. The 2026-06-12 audit
+       confirmed this is scan-field extent, not beam size.
+    5. Otherwise → :attr:`CalibrationSource.UNKNOWN` with scale ``1.0``;
+       the reader raises in strict mode.
     """
-    # Environ beam_size wins outright (when present and parseable).
     diagnostics: list[Diagnostic] = []
+
+    # 1. Explicit user pixel pitch — direct scale, highest precedence.
+    if user_pixel_size_um is not None:
+        return (
+            ResolvedValue(
+                value=float(user_pixel_size_um),
+                source=CalibrationSource.USER_CONFIG,
+                note=(
+                    f"user-supplied pixel_size_um="
+                    f"{user_pixel_size_um} (mode={mode.value})"
+                ),
+            ),
+            diagnostics,
+        )
+
+    # 2. Explicit user field width — derived scale.
+    if user_field_width_um is not None:
+        return (
+            ResolvedValue(
+                value=float(user_field_width_um) / xdim,
+                source=CalibrationSource.USER_CONFIG,
+                note=(
+                    f"user-supplied field_width_um="
+                    f"{user_field_width_um} / xdim={xdim} "
+                    f"(mode={mode.value})"
+                ),
+            ),
+            diagnostics,
+        )
+
+    # 3. Environ nominal beam size — a nominal spot size, NOT a confirmed
+    #    raster pitch. Warned fallback in non-strict modes; strict refuses it.
     beam_size_str = (
         environ.get(beam_size_key) if beam_size_key is not None else None
     )
+    beam_parsed: float | None = None
     if beam_size_str is not None:
         try:
-            parsed = parse_micrometre_value(beam_size_str)
-            # A beam-size key records the NOMINAL spot size, which is not
-            # necessarily the raster scan pitch (pixel spacing). They may
-            # coincide, but that must be confirmed — flag it so calibrated
-            # scale bars are not trusted blindly.
-            diagnostics.append(
-                Diagnostic(
-                    "warning",
-                    "navigation_scale_from_nominal_beam_size",
-                    f"navigation pixel scale taken from environ {beam_size_key!r} "
-                    f"(= {parsed} µm): this is a nominal beam/spot size, not "
-                    f"necessarily the raster scan pitch. Confirm they match — or "
-                    f"pass an explicit pixel_size_um — before publishing scale bars.",
-                )
-            )
-            return (
-                ResolvedValue(
-                    value=parsed,
-                    source=CalibrationSource.SOURCE_METADATA,
-                    note=(
-                        f"parsed from environ {beam_size_key!r} "
-                        f"(mode={mode.value})"
-                    ),
-                ),
-                diagnostics,
-            )
+            beam_parsed = parse_micrometre_value(beam_size_str)
         except MetadataParseError as exc:
             diagnostics.append(
                 Diagnostic(
@@ -619,36 +792,49 @@ def resolve_navigation_scale_calibration(
             )
         )
 
-    # User-supplied pixel size — direct scale.
-    if user_pixel_size_um is not None:
-        return (
-            ResolvedValue(
-                value=float(user_pixel_size_um),
-                source=CalibrationSource.USER_CONFIG,
-                note=(
-                    f"user-supplied pixel_size_um="
-                    f"{user_pixel_size_um} (mode={mode.value})"
+    if beam_parsed is not None:
+        if mode is ConversionMode.STRICT:
+            diagnostics.append(
+                Diagnostic(
+                    severity="warning",
+                    code="navigation_scale_nominal_beam_size_refused_in_strict",
+                    message=(
+                        f"environ {beam_size_key!r} records a nominal beam/spot "
+                        f"size (= {beam_parsed} µm), not a confirmed raster scan "
+                        f"pitch; strict mode refuses it. Supply an explicit "
+                        f"pixel_size_um / field_width_um, or metadata that records "
+                        f"the raster pitch."
+                    ),
+                )
+            )
+            # fall through (strict also blocks the preset) → UNKNOWN → raise.
+        else:
+            diagnostics.append(
+                Diagnostic(
+                    severity="warning",
+                    code="navigation_scale_from_nominal_beam_size",
+                    message=(
+                        f"navigation pixel scale taken from environ "
+                        f"{beam_size_key!r} (= {beam_parsed} µm): this is a nominal "
+                        f"beam/spot size, not necessarily the raster scan pitch. "
+                        f"Confirm they match — or pass an explicit pixel_size_um — "
+                        f"before publishing scale bars."
+                    ),
+                )
+            )
+            return (
+                ResolvedValue(
+                    value=beam_parsed,
+                    source=CalibrationSource.SOURCE_METADATA,
+                    note=(
+                        f"parsed from environ {beam_size_key!r} "
+                        f"(mode={mode.value})"
+                    ),
                 ),
-            ),
-            diagnostics,
-        )
+                diagnostics,
+            )
 
-    # User-supplied field width — derived scale.
-    if user_field_width_um is not None:
-        return (
-            ResolvedValue(
-                value=float(user_field_width_um) / xdim,
-                source=CalibrationSource.USER_CONFIG,
-                note=(
-                    f"user-supplied field_width_um="
-                    f"{user_field_width_um} / xdim={xdim} "
-                    f"(mode={mode.value})"
-                ),
-            ),
-            diagnostics,
-        )
-
-    # Legacy preset (only in non-strict modes).
+    # 4. Legacy preset scan-field extent (non-strict modes only).
     if (
         mode is not ConversionMode.STRICT
         and preset_legacy_field_width_um is not None
@@ -666,16 +852,15 @@ def resolve_navigation_scale_calibration(
             diagnostics,
         )
 
-    # Nothing resolved.
+    # 5. Nothing resolved.
     diagnostics.append(
         Diagnostic(
             severity="warning",
             code="navigation_scale_unknown",
             message=(
-                f"No beam size in environ, no user pixel_size_um / "
-                f"field_width_um, no preset legacy_field_width_um "
-                f"applicable (mode={mode.value}); navigation scale "
-                f"set to 1.0."
+                f"No explicit pixel_size_um / field_width_um, no usable "
+                f"raster-pitch metadata, no applicable preset "
+                f"(mode={mode.value}); navigation scale set to 1.0."
             ),
         )
     )
@@ -723,6 +908,7 @@ def raise_if_strict_unresolved(
 __all__ = [
     "compute_roi_scale_from_units",
     "raise_if_strict_unresolved",
+    "read_energy_calibration_metadata",
     "read_environ_table",
     "read_roi_table",
     "resolve_energy_offset",

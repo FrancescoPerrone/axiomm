@@ -64,6 +64,21 @@ class HDF5MapSchema:
         ``None`` disables beam-size lookup; the navigation scale
         then falls back to ``fallback_field_width_um / xdim`` (per
         :class:`HDF5MapConfig`).
+    mca_energy_path
+        HDF5 path to the affine per-channel energy grid stored with
+        the summed counts (e.g. ``/xrmmap/mcasum/energy``). When it
+        holds a finite, strictly-increasing, uniformly-spaced axis of
+        length ``n_channels`` the reader adopts it as the authoritative
+        ``SOURCE_METADATA`` energy scale + offset. ``None`` disables
+        the lookup.
+    mca_calib_slope_path, mca_calib_offset_path
+        HDF5 paths to the MCA linear-calibration coefficients
+        (``E = slope * channel + offset``, keV). Used as the
+        ``SOURCE_METADATA`` energy calibration when no usable stored
+        energy grid is present; cross-checked against the grid when
+        both exist. ``None`` disables the lookup. A per-detector
+        (length > 1) coefficient is reported as unsupported rather
+        than guessed.
     navigation_x_name, navigation_y_name
         Axis names assigned to the first two array dimensions in
         the produced :class:`AxiommSignalPayload`.
@@ -78,6 +93,13 @@ class HDF5MapSchema:
     roi_name_path: str | None = None
     roi_limits_path: str | None = None
     beam_size_key: str | None = None
+    #: Native MCA energy-calibration metadata. ``mca_energy_path`` points at the
+    #: affine per-channel energy grid stored with the summed counts; the slope/offset
+    #: paths carry the linear coefficients. All None by default (structural schema);
+    #: the XRM-Map constant below fills in the canonical Larch paths.
+    mca_energy_path: str | None = None
+    mca_calib_slope_path: str | None = None
+    mca_calib_offset_path: str | None = None
     #: Optional per-pixel scaler channels for intensity normalization — the incident
     #: flux monitor (I0) and the dead-time correction factor. Where they live is
     #: format-specific (these defaults target the Larch/XRM-Map layout); None skips it.
@@ -104,6 +126,9 @@ XRMMAP_H5_SCHEMA: HDF5MapSchema = HDF5MapSchema(
     i0_path="/xrmmap/scalars/I0",
     dtfactor_path="/xrmmap/mcasum/dtfactor",
     beam_size_key="Experiment.Beam_Size__Nominal",
+    mca_energy_path="/xrmmap/mcasum/energy",
+    mca_calib_slope_path="/xrmmap/config/mca_calib/slope",
+    mca_calib_offset_path="/xrmmap/config/mca_calib/offset",
 )
 
 

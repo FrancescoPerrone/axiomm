@@ -92,10 +92,13 @@ class ConversionMode(str, Enum):
     calibration value. Diagnostics still flag every preset use."""
 
     GENERIC = "generic"
-    """Safe public default. **No silent legacy-preset fallback.**
-    User config or source metadata must resolve every required value;
-    otherwise a warning diagnostic is emitted and the value remains
-    ``UNKNOWN``. Optional values may stay ``UNKNOWN`` without warning."""
+    """Safe public default. Honours legacy-preset fallback but **loudly**:
+    when neither user config nor source metadata resolves a value, the
+    recognised preset is applied and tagged ``LEGACY_PRESET`` with a
+    ``warning``-severity diagnostic (not silent, and not left ``UNKNOWN``).
+    A value that no user/metadata/preset source resolves does remain
+    ``UNKNOWN`` with a warning. Use ``STRICT`` to refuse preset fallback
+    entirely; use ``LEGACY`` to apply it at ``info`` severity instead."""
 
     STRICT = "strict"
     """No inference allowed. Every required calibration value must
